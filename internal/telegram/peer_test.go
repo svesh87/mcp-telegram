@@ -6,9 +6,9 @@ import (
 	"github.com/gotd/td/tg"
 )
 
-// The identifiers in the access lists are the ones a person copies out of a Telegram
-// client. If this mapping drifts, an access list silently stops matching the chat it was
-// written for, so it is pinned here.
+// The identifiers in the access rules are the ones a person copies out of a Telegram
+// client. If this mapping drifts, a rule silently stops matching the chat it was written
+// for, so it is pinned here.
 func TestChatIdentifiersMatchWhatAClientShows(t *testing.T) {
 	cases := []struct {
 		name string

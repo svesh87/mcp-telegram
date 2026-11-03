@@ -276,9 +276,21 @@ func TestWebLoginRefusals(t *testing.T) {
 
 	t.Run("auth restart", func(t *testing.T) {
 		login, _, _ := webLogin(&fakeAuth{sendErr: tgerr.New(500, "AUTH_RESTART")})
+		restarted := 0
+		login.restart = func() { restarted++ }
+
 		_, err := login.Start(context.Background(), testPhone)
-		if !tgerr.Is(err, "AUTH_RESTART") || !strings.Contains(err.Error(), "mcp-telegram login") {
+		if err == nil || !strings.Contains(err.Error(), "send the code again") {
 			t.Errorf("AUTH_RESTART is not explained: %v", err)
+		}
+		// The stale session is set aside by the page itself: nobody has to stop the server.
+		if restarted != 1 {
+			t.Errorf("the account was restarted %d times", restarted)
+		}
+
+		login.restart = nil
+		if _, err := login.Start(context.Background(), testPhone); err == nil {
+			t.Error("AUTH_RESTART without a restart hook was taken for success")
 		}
 	})
 

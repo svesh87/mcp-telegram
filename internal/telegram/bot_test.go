@@ -199,7 +199,7 @@ func TestBotSendMessage(t *testing.T) {
 		return map[string]any{"message_id": 77}, true, ""
 	}
 
-	sent, err := client.SendMessage(context.Background(), 424242, "done", 76)
+	sent, err := client.SendMessage(context.Background(), 424242, "done", 76, TextOptions{})
 	if err != nil {
 		t.Fatalf("SendMessage: %v", err)
 	}
@@ -218,7 +218,7 @@ func TestBotSendMessage(t *testing.T) {
 func TestBotRefusesAnEmptyMessage(t *testing.T) {
 	_, client := newBotServer(t)
 
-	if _, err := client.SendMessage(context.Background(), 424242, "", 0); err == nil {
+	if _, err := client.SendMessage(context.Background(), 424242, "", 0, TextOptions{}); err == nil {
 		t.Error("an empty message was sent")
 	}
 }
@@ -453,5 +453,77 @@ func TestBotHandlesAnAnswerThatIsNotWhatItClaims(t *testing.T) {
 	fake.answer("getMe", "not an object")
 	if _, err := client.Me(context.Background()); err == nil {
 		t.Error("a result of the wrong shape was accepted")
+	}
+}
+
+func TestBotFormattedEditAndPin(t *testing.T) {
+	fake, client := newBotServer(t)
+
+	bodies := map[string]map[string]any{}
+	record := func(method string, result any, ok bool, description string) {
+		fake.handlers[method] = func(r *http.Request) (any, bool, string) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("reading the %s request: %v", method, err)
+			}
+			bodies[method] = body
+			return result, ok, description
+		}
+	}
+	record("sendMessage", map[string]any{"message_id": 5}, true, "")
+	record("editMessageText", true, true, "")
+	record("pinChatMessage", true, true, "")
+	record("unpinChatMessage", true, true, "")
+
+	html := TextOptions{ParseMode: ParseModeHTML, DisableLinkPreview: true}
+	if sent, err := client.SendMessage(context.Background(), 424242, "<b>hi</b>", 0, html); err != nil || sent.MessageID != 5 {
+		t.Fatalf("SendMessage: %+v, %v", sent, err)
+	}
+	if body := bodies["sendMessage"]; body["parse_mode"] != "HTML" ||
+		body["link_preview_options"].(map[string]any)["is_disabled"] != true {
+		t.Errorf("the formatted message went out as %v", body)
+	}
+	if _, err := client.SendMessage(context.Background(), 424242, "<b>hi", 0, html); err == nil {
+		t.Error("broken HTML was sent")
+	}
+
+	edited, err := client.EditMessage(context.Background(), 424242, 5, "new", TextOptions{})
+	if err != nil || edited.Unchanged || edited.MessageID != 5 || bodies["editMessageText"]["message_id"] != float64(5) {
+		t.Errorf("EditMessage: %+v, %v", edited, err)
+	}
+	if _, ok := bodies["editMessageText"]["parse_mode"]; ok {
+		t.Error("a plain edit carried a parse mode")
+	}
+	record("editMessageText", nil, false, "Bad Request: message is not modified: specified new message content "+
+		"and reply markup are exactly the same as a current content and reply markup of the message")
+	if edited, err := client.EditMessage(context.Background(), 424242, 5, "new", TextOptions{}); err != nil || !edited.Unchanged {
+		t.Errorf("an edit to the same text: %+v, %v", edited, err)
+	}
+	record("editMessageText", nil, false, "Bad Request: message to edit not found")
+	if _, err := client.EditMessage(context.Background(), 424242, 5, "new", TextOptions{}); err == nil {
+		t.Error("a failed edit succeeded")
+	}
+	if _, err := client.EditMessage(context.Background(), 424242, 0, "new", TextOptions{}); err == nil {
+		t.Error("an edit without a message was sent")
+	}
+	if _, err := client.EditMessage(context.Background(), 424242, 5, "", TextOptions{}); err == nil {
+		t.Error("an empty edit was sent")
+	}
+
+	if err := client.PinMessage(context.Background(), 424242, 5, true); err != nil ||
+		bodies["pinChatMessage"]["disable_notification"] != true || bodies["pinChatMessage"]["message_id"] != float64(5) {
+		t.Errorf("PinMessage: %v, %v", err, bodies["pinChatMessage"])
+	}
+	if err := client.PinMessage(context.Background(), 424242, 0, true); err == nil {
+		t.Error("a pin without a message was sent")
+	}
+	if err := client.UnpinMessage(context.Background(), 424242, 0); err != nil {
+		t.Errorf("UnpinMessage: %v", err)
+	}
+	if _, ok := bodies["unpinChatMessage"]["message_id"]; ok {
+		t.Error("an unpin of the latest named a message")
+	}
+	if err := client.UnpinMessage(context.Background(), 424242, 5); err != nil || bodies["unpinChatMessage"]["message_id"] != float64(5) {
+		t.Errorf("UnpinMessage of one: %v", err)
 	}
 }

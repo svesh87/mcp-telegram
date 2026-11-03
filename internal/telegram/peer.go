@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/gotd/td/constant"
@@ -14,7 +15,25 @@ type Chat struct {
 	Kind     string `json:"kind"`
 	Title    string `json:"title,omitempty"`
 	Username string `json:"username,omitempty"`
+	// Bot and Service mark a person who is not one: a bot, or one of Telegram's own
+	// accounts (notifications, Replies and the like). Neither ever starts a bot.
+	Bot     bool `json:"bot,omitempty"`
+	Service bool `json:"service,omitempty"`
 }
+
+// serviceUsers are Telegram's own accounts that are not marked as such: the login and
+// service notifications, Replies, the channel and anonymous-admin stand-ins, BotFather.
+var serviceUsers = map[int64]bool{
+	777000:     true,
+	42777:      true,
+	1271266957: true,
+	136817688:  true,
+	1087968824: true,
+	93372553:   true,
+}
+
+// IsServiceUser says whether a user identifier is one of Telegram's own accounts.
+func IsServiceUser(id int64) bool { return serviceUsers[id] }
 
 // Chat kinds.
 const (
@@ -23,10 +42,10 @@ const (
 	ChatKindChannel = "channel"
 )
 
-// peerCache maps the chat identifiers used in the access lists to the input peers
+// peerCache maps the chat identifiers used in the access rules to the input peers
 // MTProto needs.
 //
-// The identifiers in the lists are the ones a person can actually copy out of a
+// The identifiers in the rules are the ones a person can actually copy out of a
 // Telegram client: negative for groups and channels, positive for people. MTProto
 // wants the plain identifier plus an access hash instead, and the hash is only handed
 // out with the peer, which is why this cache is filled from the dialog list rather
@@ -68,6 +87,19 @@ func (c *peerCache) chat(id int64) (Chat, bool) {
 	return chat, ok
 }
 
+// byUsername finds a known chat by its username, in any case.
+func (c *peerCache) byUsername(username string) (Chat, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	for _, chat := range c.chats {
+		if chat.Username != "" && strings.EqualFold(chat.Username, username) {
+			return chat, true
+		}
+	}
+	return Chat{}, false
+}
+
 // addUsers and addChats fill the cache from any response that carries entity lists.
 func (c *peerCache) addUsers(users []tg.UserClass) {
 	for _, raw := range users {
@@ -83,6 +115,8 @@ func (c *peerCache) addUsers(users []tg.UserClass) {
 				Kind:     ChatKindUser,
 				Title:    userName(user),
 				Username: user.Username,
+				Bot:      user.Bot,
+				Service:  user.Support || IsServiceUser(user.ID),
 			})
 	}
 }

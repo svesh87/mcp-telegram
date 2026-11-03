@@ -3,8 +3,10 @@ package tools
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/svesh87/mcp-telegram/internal/access"
@@ -12,7 +14,7 @@ import (
 )
 
 func TestBotInfo(t *testing.T) {
-	r := &registry{opts: testOptions(testLists())}
+	r := &registry{opts: testOptions(t, testLists())}
 
 	result, err := r.botInfo(context.Background(), request(nil))
 	if err != nil {
@@ -28,7 +30,7 @@ func TestBotInfo(t *testing.T) {
 }
 
 func TestBotChatInfoFollowsTheList(t *testing.T) {
-	r := &registry{opts: testOptions(testLists())}
+	r := &registry{opts: testOptions(t, testLists())}
 
 	result, err := r.botChatInfo(context.Background(), request(map[string]any{"chat_id": "424242"}))
 	if err != nil {
@@ -46,7 +48,7 @@ func TestBotChatInfoFollowsTheList(t *testing.T) {
 		t.Fatalf("botChatInfo: %v", err)
 	}
 	if !refused.IsError {
-		t.Error("the bot answered about a chat in no access list")
+		t.Error("the bot answered about a chat nobody allowed")
 	}
 
 	broken, err := r.botChatInfo(context.Background(), request(nil))
@@ -59,7 +61,7 @@ func TestBotChatInfoFollowsTheList(t *testing.T) {
 }
 
 func TestBotWriting(t *testing.T) {
-	opts := testOptions(testLists())
+	opts := testOptions(t, testLists())
 	opts.AllowWrite = true
 	r := &registry{opts: opts}
 
@@ -103,13 +105,13 @@ func TestBotWriting(t *testing.T) {
 		t.Fatal("the bot wrote to a chat in no write list")
 	}
 
-	if sender := opts.BotWrite.(*fakeBot); len(sender.sent) != 2 {
+	if sender := botOf(opts); len(sender.sent) != 2 {
 		t.Errorf("%d messages went out, want the refused one to have stopped here", len(sender.sent))
 	}
 }
 
 func TestBotWritingNeedsItsArguments(t *testing.T) {
-	opts := testOptions(testLists())
+	opts := testOptions(t, testLists())
 	opts.AllowWrite = true
 	r := &registry{opts: opts}
 
@@ -139,7 +141,7 @@ func TestBotWritingNeedsItsArguments(t *testing.T) {
 }
 
 func TestBotDownload(t *testing.T) {
-	opts := testOptions(testLists())
+	opts := testOptions(t, testLists())
 	opts.DownloadDir = t.TempDir()
 	r := &registry{opts: opts}
 
@@ -163,8 +165,8 @@ func TestBotDownload(t *testing.T) {
 	}
 
 	// And without a configured directory the tool refuses even with a valid identifier.
-	bare := &registry{opts: testOptions(testLists())}
-	refused, err := bare.botDownload(context.Background(), request(map[string]any{"file_id": "abc"}))
+	without := &registry{opts: testOptions(t, testLists())}
+	refused, err := without.botDownload(context.Background(), request(map[string]any{"file_id": "abc"}))
 	if err != nil {
 		t.Fatalf("botDownload: %v", err)
 	}
@@ -175,8 +177,7 @@ func TestBotDownload(t *testing.T) {
 
 // The bot queue can be empty, and an empty answer must not look like a filtered one.
 func TestBotUpdatesWhenTheQueueIsEmpty(t *testing.T) {
-	opts := testOptions(testLists())
-	opts.BotRead = &fakeBot{}
+	opts := testOptions(t, testLists())
 	r := &registry{opts: opts}
 
 	result, err := r.botUpdates(context.Background(), request(nil))
@@ -186,7 +187,7 @@ func TestBotUpdatesWhenTheQueueIsEmpty(t *testing.T) {
 
 	var payload struct {
 		Count      int `json:"count"`
-		Skipped    int `json:"skipped_not_in_access_list"`
+		Skipped    int `json:"skipped_not_allowed"`
 		NextOffset int `json:"next_offset"`
 	}
 	payloadOf(t, result, &payload)
@@ -197,10 +198,10 @@ func TestBotUpdatesWhenTheQueueIsEmpty(t *testing.T) {
 }
 
 func TestUserDownloadAndSendFile(t *testing.T) {
-	opts := testOptions(testLists())
+	opts := testOptions(t, testLists())
 	opts.AllowWrite = true
 	opts.DownloadDir = t.TempDir()
-	opts.UserRead = &fakeUser{saved: telegram.SavedFile{Path: "/downloads/invoice.pdf", Size: 10}}
+	setUser(opts, &fakeUser{saved: telegram.SavedFile{Path: "/downloads/invoice.pdf", Size: 10}})
 	r := &registry{opts: opts}
 
 	invoice := tempFile(t, "invoice.pdf")
@@ -243,7 +244,7 @@ func TestUserDownloadAndSendFile(t *testing.T) {
 	if sent.MessageID != 8 {
 		t.Errorf("sent is %+v", sent)
 	}
-	if got := opts.UserWrite.(*fakeUser).sentPath; got != invoice {
+	if got := userOf(opts).sentPath; got != invoice {
 		t.Errorf("the path that went out is %q", got)
 	}
 
@@ -270,7 +271,7 @@ func TestUserDownloadAndSendFile(t *testing.T) {
 }
 
 func TestUserSendMessageNeedsText(t *testing.T) {
-	opts := testOptions(testLists())
+	opts := testOptions(t, testLists())
 	opts.AllowWrite = true
 	r := &registry{opts: opts}
 
@@ -294,16 +295,12 @@ func TestUserSendMessageNeedsText(t *testing.T) {
 }
 
 func TestSearchAndChatsPassFailuresOn(t *testing.T) {
-	opts := testOptions(testLists())
+	opts := testOptions(t, testLists())
 	failing := &fakeUser{err: errNoConnection}
-	opts.UserRead = failing
+	setUser(opts, failing)
 	r := &registry{opts: opts}
 
 	for name, call := range map[string]func() (bool, error){
-		"chats": func() (bool, error) {
-			result, err := r.userChats(context.Background(), request(nil))
-			return result.IsError, err
-		},
 		"search": func() (bool, error) {
 			result, err := r.userSearch(context.Background(), request(map[string]any{
 				"chat_id": "-1001111111111", "query": "invoice",
@@ -325,9 +322,28 @@ func TestSearchAndChatsPassFailuresOn(t *testing.T) {
 			return result.IsError, err
 		},
 		"bot updates": func() (bool, error) {
-			bot := &registry{opts: testOptions(testLists())}
-			bot.opts.BotRead = &fakeBot{err: errNoConnection}
+			bot := &registry{opts: testOptions(t, testLists())}
+			setBot(bot.opts, &fakeBot{err: errNoConnection})
 			result, err := bot.botUpdates(context.Background(), request(nil))
+			return result.IsError, err
+		},
+		"bot info": func() (bool, error) {
+			bot := &registry{opts: testOptions(t, testLists())}
+			setBot(bot.opts, &fakeBot{err: errNoConnection})
+			result, err := bot.botInfo(context.Background(), request(nil))
+			return result.IsError, err
+		},
+		"bot chat info": func() (bool, error) {
+			bot := &registry{opts: testOptions(t, testLists())}
+			setBot(bot.opts, &fakeBot{err: errNoConnection})
+			result, err := bot.botChatInfo(context.Background(), request(map[string]any{"chat_id": "424242"}))
+			return result.IsError, err
+		},
+		"bot download": func() (bool, error) {
+			bot := &registry{opts: testOptions(t, testLists())}
+			bot.opts.DownloadDir = t.TempDir()
+			setBot(bot.opts, &fakeBot{err: errNoConnection})
+			result, err := bot.botDownload(context.Background(), request(map[string]any{"file_id": "x"}))
 			return result.IsError, err
 		},
 	} {
@@ -343,7 +359,7 @@ func TestSearchAndChatsPassFailuresOn(t *testing.T) {
 
 // A search does reach Telegram, so the query and the limit have to arrive unchanged.
 func TestSearchArgumentsArrive(t *testing.T) {
-	opts := testOptions(testLists())
+	opts := testOptions(t, testLists())
 	r := &registry{opts: opts}
 
 	if _, err := r.userSearch(context.Background(), request(map[string]any{
@@ -354,37 +370,69 @@ func TestSearchArgumentsArrive(t *testing.T) {
 		t.Fatalf("userSearch: %v", err)
 	}
 
-	reader := opts.UserRead.(*fakeUser)
+	reader := userOf(opts)
 	if reader.searchText != "invoice" || reader.searchLimit != 5 {
 		t.Errorf("the search arrived as %q with limit %d", reader.searchText, reader.searchLimit)
 	}
 }
 
-func TestAccessListsOfABotOnlyServer(t *testing.T) {
-	opts := testOptions(testLists())
-	opts.Identities = []access.Identity{access.Bot}
+// The bot argument is never guessed either, and a bot with a webhook is left to the
+// program it belongs to.
+func TestTheBotIsNeverGuessed(t *testing.T) {
+	opts := testOptions(t, testLists())
 	r := &registry{opts: opts}
 
-	result, err := r.accessLists(context.Background(), request(nil))
-	if err != nil {
-		t.Fatalf("accessLists: %v", err)
+	for name, arguments := range map[string]map[string]any{
+		"missing":   {},
+		"not there": {"bot": "@other_bot"},
+	} {
+		result, err := r.botInfo(context.Background(), bare(arguments))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !result.IsError || !strings.Contains(textOf(t, result), botName) {
+			t.Errorf("%s: %s", name, textOf(t, result))
+		}
 	}
 
-	var payload struct {
-		Identities  []string       `json:"identities"`
-		Lists       map[string]any `json:"lists"`
-		DownloadDir string         `json:"download_dir"`
+	// Any spelling of the username finds it.
+	if result, _ := r.botInfo(context.Background(), bare(map[string]any{"bot": "Helper_Bot"})); result.IsError {
+		t.Errorf("the username without @: %s", textOf(t, result))
 	}
-	payloadOf(t, result, &payload)
 
-	if len(payload.Identities) != 1 || payload.Identities[0] != "bot" {
-		t.Errorf("identities are %v", payload.Identities)
+	opts.Bots.(*fakeBots).info.Webhook = "https://hooks.example.com"
+	result, _ := r.botUpdates(context.Background(), request(nil))
+	if !result.IsError || !strings.Contains(textOf(t, result), "webhook") {
+		t.Errorf("a bot with a webhook: %s", textOf(t, result))
 	}
-	if _, ok := payload.Lists["user"]; ok {
-		t.Error("the account's lists are reported by a bot-only server")
+
+	opts.Bots.(*fakeBots).none = true
+	result, _ = r.botInfo(context.Background(), request(nil))
+	if !result.IsError || !strings.Contains(textOf(t, result), "no bots yet") {
+		t.Errorf("no bots: %s", textOf(t, result))
 	}
-	if payload.DownloadDir != "" {
-		t.Errorf("download_dir is %q on a server without one", payload.DownloadDir)
+}
+
+// A bot's rules are its own: the account's chats are not the bot's.
+func TestBotRulesAreTheBotsOwn(t *testing.T) {
+	opts := testOptions(t, testLists())
+	opts.AllowWrite = true
+	r := &registry{opts: opts}
+
+	result, _ := r.botSendMessage(context.Background(), request(map[string]any{
+		"chat_id": "-1002222222222", "text": "hi",
+	}))
+	if !result.IsError || !strings.Contains(textOf(t, result), botName) {
+		t.Errorf("the bot wrote to the account's chat: %s", textOf(t, result))
+	}
+
+	if _, err := opts.Rules.Set(access.BotOwner(botID), writableChat, access.Write, ""); err != nil {
+		t.Fatal(err)
+	}
+	if result, _ := r.botSendMessage(context.Background(), request(map[string]any{
+		"chat_id": "-1002222222222", "text": "hi",
+	})); result.IsError {
+		t.Errorf("a chat allowed for the bot was refused: %s", textOf(t, result))
 	}
 }
 
@@ -404,7 +452,7 @@ func tempFile(t *testing.T, name string) string {
 // A script sending its own bytes never hands the file system to the server, and the
 // monthly bundle goes out as one album so it can be forwarded on in one piece.
 func TestBotSendAlbumFromContent(t *testing.T) {
-	opts := testOptions(testLists())
+	opts := testOptions(t, testLists())
 	opts.AllowWrite = true
 	r := &registry{opts: opts}
 
@@ -429,7 +477,7 @@ func TestBotSendAlbumFromContent(t *testing.T) {
 		t.Errorf("sent is %+v", sent)
 	}
 
-	sender := opts.BotWrite.(*fakeBot)
+	sender := botOf(opts)
 	if len(sender.sentFiles) != 2 {
 		t.Fatalf("%d files went out", len(sender.sentFiles))
 	}
@@ -442,7 +490,7 @@ func TestBotSendAlbumFromContent(t *testing.T) {
 }
 
 func TestBotSendAlbumRefusesNonsense(t *testing.T) {
-	opts := testOptions(testLists())
+	opts := testOptions(t, testLists())
 	opts.AllowWrite = true
 	r := &registry{opts: opts}
 
@@ -477,5 +525,101 @@ func TestBotSendAlbumRefusesNonsense(t *testing.T) {
 				t.Error("it was accepted")
 			}
 		})
+	}
+}
+
+// A channel digest: formatted, edited in place, pinned quietly. All of it only where the
+// bot may write, and only on a server started with writing enabled.
+func TestBotDigestTools(t *testing.T) {
+	readOnly := registeredTools(t, testOptions(t, testLists()))
+	for _, name := range []string{"telegram_bot_edit_message", "telegram_bot_pin_message", "telegram_bot_unpin_message"} {
+		if contains(readOnly, name) {
+			t.Errorf("%s is there without --allow-write", name)
+		}
+	}
+
+	opts := testOptions(t, testLists())
+	opts.AllowWrite = true
+	r := &registry{opts: opts}
+	bot := botOf(opts)
+
+	result, text := call(t, r.botSendMessage, map[string]any{"chat_id": "424242", "text": "<b>Digest</b>",
+		"parse_mode": "html"})
+	if result.IsError || !strings.Contains(text, `"message_id":9`) || bot.textOpts.ParseMode != "HTML" ||
+		!bot.textOpts.DisableLinkPreview {
+		t.Errorf("a formatted message: %s, %+v", text, bot.textOpts)
+	}
+	if _, text := call(t, r.botSendMessage, map[string]any{"chat_id": "424242", "text": "<b>Digest",
+		"parse_mode": "HTML"}); !strings.Contains(text, "never closed") {
+		t.Errorf("broken HTML: %s", text)
+	}
+	if _, text := call(t, r.botSendMessage, map[string]any{"chat_id": "424242", "text": "x",
+		"parse_mode": "MarkdownV2"}); !strings.Contains(text, "not supported") {
+		t.Errorf("another parse mode: %s", text)
+	}
+	if _, text := call(t, r.botSendMessage, map[string]any{"chat_id": "424242", "text": strings.Repeat("a", 5000)}); !strings.Contains(text, "5000 characters") {
+		t.Errorf("a long text: %s", text)
+	}
+	if result, _ := call(t, r.botSendMessage, map[string]any{"chat_id": "424242", "text": "https://x.example",
+		"parse_mode": "HTML", "disable_link_preview": false}); result.IsError || bot.textOpts.DisableLinkPreview {
+		t.Error("the link preview could not be kept")
+	}
+	if call(t, r.botSendMessage, map[string]any{"chat_id": "424242", "text": "plain"}); bot.textOpts.DisableLinkPreview {
+		t.Error("a plain message lost its preview")
+	}
+
+	result, text = call(t, r.botEditMessage, map[string]any{"chat_id": "424242", "message_id": float64(9), "text": "new",
+		"parse_mode": "HTML"})
+	if result.IsError || !strings.Contains(text, `"message_id":9`) || strings.Contains(text, "unchanged") {
+		t.Errorf("an edit: %s", text)
+	}
+	if _, text := call(t, r.botEditMessage, map[string]any{"chat_id": "424242", "message_id": float64(9), "text": "same"}); !strings.Contains(text, `"unchanged":true`) {
+		t.Errorf("an edit to the same text: %s", text)
+	}
+	for _, args := range []map[string]any{
+		{"chat_id": "-1003333333333", "message_id": float64(9), "text": "x"},
+		{"chat_id": "424242", "text": "x"},
+		{"chat_id": "424242", "message_id": float64(9)},
+		{"chat_id": "424242", "message_id": float64(9), "text": "x", "parse_mode": "md"},
+	} {
+		if result, _ := call(t, r.botEditMessage, args); !result.IsError {
+			t.Errorf("an edit with %v went through", args)
+		}
+	}
+
+	if result, text := call(t, r.botPinMessage, map[string]any{"chat_id": "424242", "message_id": float64(9)}); result.IsError ||
+		!strings.Contains(text, `"pinned":true`) {
+		t.Errorf("a pin: %s", text)
+	}
+	if result, _ := call(t, r.botPinMessage, map[string]any{"chat_id": "424242", "message_id": float64(9), "silent": false}); result.IsError {
+		t.Error("a loud pin failed")
+	}
+	if result, text := call(t, r.botUnpinMessage, map[string]any{"chat_id": "424242"}); result.IsError || !strings.Contains(text, `"pinned":false`) {
+		t.Errorf("an unpin: %s", text)
+	}
+	if got := strings.Join(bot.pins, "; "); got != "pin 9 silent=true; pin 9 silent=false; unpin 0" {
+		t.Errorf("the pins were %s", got)
+	}
+	for handler, args := range map[string]map[string]any{
+		"pin no chat":   {"chat_id": "-1003333333333", "message_id": float64(9)},
+		"pin no id":     {"chat_id": "424242"},
+		"unpin no chat": {"chat_id": "-1003333333333"},
+	} {
+		h := r.botPinMessage
+		if strings.HasPrefix(handler, "unpin") {
+			h = r.botUnpinMessage
+		}
+		if result, _ := call(t, h, args); !result.IsError {
+			t.Errorf("%s went through", handler)
+		}
+	}
+
+	bot.err = errors.New("Bad Request: not enough rights")
+	for _, h := range []func(context.Context, mcpRequest) (*mcpResult, error){
+		r.botPinMessage, r.botUnpinMessage, r.botEditMessage, r.botSendMessage,
+	} {
+		if result, _ := call(t, h, map[string]any{"chat_id": "424242", "message_id": float64(9), "text": "x"}); !result.IsError {
+			t.Error("a refusal from Telegram was taken for success")
+		}
 	}
 }

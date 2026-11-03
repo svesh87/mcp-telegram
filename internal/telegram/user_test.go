@@ -12,20 +12,24 @@ import (
 )
 
 // A client built for these tests is connected to nothing. Everything below is the part
-// of the user identity that decides things, rather than the part that talks.
+// of an account that decides things, rather than the part that talks.
 func testClient() *UserClient {
-	client := &UserClient{
-		cache: newPeerCache(),
-		ready: make(chan struct{}),
-		done:  make(chan struct{}),
-	}
+	client := newUserClient("test", "", nil)
 	client.refresh = func(context.Context) error { return nil }
 
 	return client
 }
 
 func ready(client *UserClient) *UserClient {
-	close(client.ready)
+	client.setState(StateReady, nil, time.Time{})
+	return client
+}
+
+// errDown stands for whatever took a connection down.
+var errDown = errors.New("no network")
+
+func broken(client *UserClient) *UserClient {
+	client.setState(StateBroken, errDown, time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
 	return client
 }
 
@@ -59,22 +63,40 @@ func TestWait(t *testing.T) {
 		}
 	})
 
-	t.Run("stopped with a reason", func(t *testing.T) {
-		client := testClient()
-		client.err = ErrNotAuthorized
-		close(client.done)
-
-		if err := client.Wait(context.Background()); !errors.Is(err, ErrNotAuthorized) {
-			t.Errorf("Wait answered %v, want the reason the client stopped", err)
+	t.Run("broken, with the reason", func(t *testing.T) {
+		err := broken(testClient()).Wait(context.Background())
+		if !errors.Is(err, errDown) || !strings.Contains(err.Error(), "12:00:00") {
+			t.Errorf("Wait answered %v, want the reason and when the next attempt is", err)
 		}
 	})
 
-	t.Run("stopped without one", func(t *testing.T) {
+	t.Run("waiting for its owner", func(t *testing.T) {
 		client := testClient()
-		close(client.done)
+		client.setState(StateSignIn, nil, time.Time{})
+
+		if err := client.Wait(context.Background()); !errors.Is(err, ErrLoginPending) {
+			t.Errorf("Wait answered %v", err)
+		}
+	})
+
+	t.Run("stopped", func(t *testing.T) {
+		client := testClient()
+		client.setState(StateStopped, context.Canceled, time.Time{})
 
 		if err := client.Wait(context.Background()); err == nil {
 			t.Error("Wait on a stopped client answered without an error")
+		}
+	})
+
+	t.Run("connecting, then ready", func(t *testing.T) {
+		client := testClient()
+		go func() {
+			client.setState(StateLoading, nil, time.Time{})
+			client.setState(StateReady, nil, time.Time{})
+		}()
+
+		if err := client.Wait(context.Background()); err != nil {
+			t.Errorf("Wait answered %v", err)
 		}
 	})
 
@@ -176,7 +198,7 @@ func TestChatsAndChatInfoComeFromTheCache(t *testing.T) {
 func TestSearchNeedsAQuery(t *testing.T) {
 	client := ready(testClient())
 
-	if _, err := client.Search(context.Background(), UserChatID(42), "", 10); err == nil {
+	if _, err := client.Search(context.Background(), UserChatID(42), "", 10, 0); err == nil {
 		t.Error("a search with no query was accepted")
 	}
 }

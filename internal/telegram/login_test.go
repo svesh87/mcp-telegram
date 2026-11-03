@@ -286,7 +286,7 @@ func TestResetSessionWhenThereIsNothingToReset(t *testing.T) {
 }
 
 func TestLoginNeedsASessionDirectory(t *testing.T) {
-	err := Login(context.Background(), UserOptions{APIID: 1, APIHash: "hash"},
+	_, err := Login(context.Background(), UserOptions{APIID: 1, APIHash: "hash"},
 		strings.NewReader(""), &bytes.Buffer{})
 	if err == nil {
 		t.Error("a login was started with nowhere to save the session")

@@ -1,4 +1,5 @@
-// Package transport serves the MCP server over stdio or streamable HTTP.
+// Package transport serves the MCP server over streamable HTTP, together with the pages
+// where the owner adds accounts and bots and decides which chats each of them may reach.
 package transport
 
 import (
@@ -19,13 +20,8 @@ const (
 	HealthPath = "/healthz"
 )
 
-// ServeStdio hands the server to the stdio transport.
-func ServeStdio(mcpServer *server.MCPServer) error {
-	return server.ServeStdio(mcpServer)
-}
-
-// ServeHTTP starts the streamable HTTP transport on address, behind bearer auth. A nil web
-// serves exactly what the server always served: /mcp and /healthz.
+// ServeHTTP starts the streamable HTTP transport on address, behind bearer auth, with the
+// pages when web is set.
 func ServeHTTP(mcpServer *server.MCPServer, address, token string, web *Web) error {
 	httpServer := &http.Server{
 		Addr:    address,
@@ -43,8 +39,8 @@ func NewHandler(mcpServer *server.MCPServer, token string) http.Handler {
 	return NewWebHandler(mcpServer, token, nil)
 }
 
-// NewWebHandler is NewHandler plus, when web is set, the login page and a redirect to it
-// from the bare root. Both sit behind the same bearer as /mcp.
+// NewWebHandler is NewHandler plus, when web is set, the pages. They sit behind the same
+// bearer as /mcp, and behind the Cloudflare Access check when that is configured.
 func NewWebHandler(mcpServer *server.MCPServer, token string, web *Web) http.Handler {
 	mux := http.NewServeMux()
 
@@ -56,12 +52,7 @@ func NewWebHandler(mcpServer *server.MCPServer, token string, web *Web) http.Han
 	mux.Handle(MCPPath, RequireBearer(server.NewStreamableHTTPServer(mcpServer), token))
 
 	if web != nil {
-		mux.Handle(LoginPath, RequireBearer(loginPage(web), token))
-		// The exact root only: anything else unknown stays a 404.
-		mux.Handle("/{$}", RequireBearer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			noStore(w)
-			http.Redirect(w, r, web.PublicURL+LoginPath, http.StatusFound)
-		}), token))
+		mux.Handle("/", RequireBearer(web.handler(), token))
 	}
 
 	return mux
@@ -69,10 +60,9 @@ func NewWebHandler(mcpServer *server.MCPServer, token string, web *Web) http.Han
 
 // RequireBearer rejects everything that does not carry the expected token.
 //
-// This server reaches Telegram as its configured identities, so whatever reaches its
-// port inherits that reach; on loopback that is any process running as the same
-// account. Comparison is constant-time so a wrong token leaks nothing through
-// response timing.
+// This server reaches Telegram as its accounts and bots, so whatever reaches its port
+// inherits that reach; on loopback that is any process running as the same account.
+// Comparison is constant-time so a wrong token leaks nothing through response timing.
 func RequireBearer(next http.Handler, token string) http.Handler {
 	expected := []byte(token)
 

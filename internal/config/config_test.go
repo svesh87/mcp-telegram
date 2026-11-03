@@ -3,300 +3,174 @@ package config
 import (
 	"strings"
 	"testing"
-
-	"github.com/svesh87/mcp-telegram/internal/access"
 )
 
-// envMap builds an Env over a map, so tests never touch the process environment.
-func envMap(values map[string]string) Env {
+func envOf(values map[string]string) Env {
 	return func(key string) string { return values[key] }
 }
 
-// A working set of values: user identity, one read list, stdio transport.
-func baseEnv() map[string]string {
+func goodEnv() map[string]string {
 	return map[string]string{
-		EnvAPIID:    "12345",
-		EnvAPIHash:  "0123456789abcdef0123456789abcdef",
-		EnvUserRead: "-1001",
+		EnvAPIID:     "12345",
+		EnvAPIHash:   "hash",
+		EnvAuthToken: "token",
 	}
 }
 
-func baseFlags() Flags {
+func goodFlags() Flags {
 	return Flags{
-		Identities: "user",
-		Transport:  TransportStdio,
-		Address:    "127.0.0.1:8080",
+		Address:    "127.0.0.1:8815",
 		SessionDir: "/session",
+		PublicURL:  "https://tg.example.com/",
 	}
 }
 
-func TestLoadAcceptsAWorkingSet(t *testing.T) {
-	cfg, err := Load(baseFlags(), envMap(baseEnv()))
-	if err != nil {
-		t.Fatalf("valid configuration rejected: %v", err)
-	}
-
-	if !cfg.Uses(access.User) || cfg.Uses(access.Bot) {
-		t.Errorf("identities = %v, want user only", cfg.Identities)
-	}
-	if cfg.APIID != 12345 {
-		t.Errorf("APIID = %d, want 12345", cfg.APIID)
-	}
-	if cfg.AllowWrite {
-		t.Error("writing is enabled without --allow-write")
-	}
-}
-
-// Three ways to run, and each is spelled out rather than guessed from which
-// credentials happen to be present.
-func TestIdentitySelection(t *testing.T) {
-	cases := []struct {
-		raw      string
-		wantUser bool
-		wantBot  bool
-		wantErr  bool
-	}{
-		{"user", true, false, false},
-		{"bot", false, true, false},
-		{"user,bot", true, true, false},
-		{"bot,user", true, true, false},
-		{" user , bot ", true, true, false},
-		{"user,user", true, false, false},
-		{"", false, false, true},
-		{"admin", false, false, true},
-		{"user,admin", false, false, true},
-	}
-
-	for _, c := range cases {
-		t.Run(c.raw, func(t *testing.T) {
-			env := baseEnv()
-			env[EnvBotToken] = "123:abc"
-
-			flags := baseFlags()
-			flags.Identities = c.raw
-
-			cfg, err := Load(flags, envMap(env))
-			if c.wantErr {
-				if err == nil {
-					t.Fatalf("identities %q accepted", c.raw)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("identities %q rejected: %v", c.raw, err)
-			}
-			if cfg.Uses(access.User) != c.wantUser || cfg.Uses(access.Bot) != c.wantBot {
-				t.Errorf("identities %q gave user=%v bot=%v", c.raw, cfg.Uses(access.User), cfg.Uses(access.Bot))
-			}
-		})
-	}
-}
-
-// Each identity needs its own credentials, and the failure has to name the missing
-// variable: "authentication failed" three screens later is not a diagnosis.
-func TestMissingCredentialsAreNamed(t *testing.T) {
-	cases := []struct {
-		name       string
-		identities string
-		drop       []string
-		wantIn     string
-	}{
-		{"user without api id", "user", []string{EnvAPIID}, EnvAPIID},
-		{"user without api hash", "user", []string{EnvAPIHash}, EnvAPIHash},
-		{"bot without token", "bot", []string{EnvBotToken}, EnvBotToken},
-		{"both, bot token missing", "user,bot", []string{EnvBotToken}, EnvBotToken},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			env := baseEnv()
-			env[EnvBotToken] = "123:abc"
-			for _, key := range c.drop {
-				delete(env, key)
-			}
-
-			flags := baseFlags()
-			flags.Identities = c.identities
-
-			_, err := Load(flags, envMap(env))
-			if err == nil {
-				t.Fatal("configuration without credentials was accepted")
-			}
-			if !strings.Contains(err.Error(), c.wantIn) {
-				t.Errorf("error does not name %s: %v", c.wantIn, err)
-			}
-		})
-	}
-}
-
-// The user identity keeps a session that has to survive container restarts, so a
-// missing session directory is a configuration error, not a detail to default.
-func TestUserIdentityRequiresSessionDir(t *testing.T) {
-	flags := baseFlags()
-	flags.SessionDir = ""
-
-	_, err := Load(flags, envMap(baseEnv()))
-	if err == nil {
-		t.Fatal("user identity without a session directory was accepted")
-	}
-	if !strings.Contains(err.Error(), "session") {
-		t.Errorf("error does not mention the session: %v", err)
-	}
-}
-
-// A bot-only server needs no phone login and therefore no session directory.
-func TestBotOnlyNeedsNoSession(t *testing.T) {
-	flags := baseFlags()
-	flags.Identities = "bot"
-	flags.SessionDir = ""
-
-	env := baseEnv()
-	env[EnvBotToken] = "123:abc"
-	env[EnvBotRead] = "-2001"
-
-	if _, err := Load(flags, envMap(env)); err != nil {
-		t.Fatalf("bot-only configuration rejected: %v", err)
-	}
-}
-
-func TestHTTPTransportRequiresToken(t *testing.T) {
-	flags := baseFlags()
-	flags.Transport = TransportHTTP
-
-	_, err := Load(flags, envMap(baseEnv()))
-	if err == nil {
-		t.Fatal("HTTP transport without a token was accepted")
-	}
-	if !strings.Contains(err.Error(), EnvAuthToken) {
-		t.Errorf("error does not name %s: %v", EnvAuthToken, err)
-	}
-
-	env := baseEnv()
-	env[EnvAuthToken] = "local-token"
-	if _, err := Load(flags, envMap(env)); err != nil {
-		t.Fatalf("HTTP transport with a token rejected: %v", err)
-	}
-}
-
-func TestUnknownTransportIsRefused(t *testing.T) {
-	flags := baseFlags()
-	flags.Transport = "websocket"
-
-	_, err := Load(flags, envMap(baseEnv()))
-	if err == nil {
-		t.Fatal("unknown transport was accepted")
-	}
-	if !strings.Contains(err.Error(), "websocket") {
-		t.Errorf("error does not quote the unknown value: %v", err)
-	}
-}
-
-// Writing enabled with nowhere to write means every writing tool would refuse every
-// chat. Saying so at startup beats letting the caller discover it per chat.
-func TestAllowWriteNeedsAWriteList(t *testing.T) {
-	flags := baseFlags()
-	flags.AllowWrite = true
-
-	_, err := Load(flags, envMap(baseEnv()))
-	if err == nil {
-		t.Fatal("--allow-write with empty write lists was accepted")
-	}
-
-	env := baseEnv()
-	env[EnvUserWrite] = "-1003"
-	if _, err := Load(flags, envMap(env)); err != nil {
-		t.Fatalf("--allow-write with a write list rejected: %v", err)
-	}
-}
-
-func TestBadChatListIsReportedWithItsVariable(t *testing.T) {
-	env := baseEnv()
-	env[EnvUserRead] = "@some_group"
-
-	_, err := Load(baseFlags(), envMap(env))
-	if err == nil {
-		t.Fatal("a chat name in the list was accepted")
-	}
-	if !strings.Contains(err.Error(), EnvUserRead) {
-		t.Errorf("error does not name the offending variable: %v", err)
-	}
-}
-
-// Without --public-url nothing changes: no login page, and nothing new is required.
-func TestPublicURLIsOptional(t *testing.T) {
-	cfg, err := Load(baseFlags(), envMap(baseEnv()))
+func TestAGoodConfiguration(t *testing.T) {
+	cfg, err := Load(goodFlags(), envOf(goodEnv()))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.PublicURL != "" {
-		t.Errorf("PublicURL = %q without the flag", cfg.PublicURL)
+
+	if cfg.APIID != 12345 || cfg.APIHash != "hash" || cfg.AuthToken != "token" {
+		t.Errorf("credentials are %+v", cfg)
+	}
+	// The trailing slash is dropped, so links are built by appending a path.
+	if cfg.PublicURL != "https://tg.example.com" {
+		t.Errorf("public URL is %q", cfg.PublicURL)
+	}
+	if cfg.Access != nil {
+		t.Error("the Access check is on without being asked for")
 	}
 }
 
-func httpFlags(publicURL string) Flags {
-	flags := baseFlags()
-	flags.Transport = TransportHTTP
-	flags.PublicURL = publicURL
-	return flags
+// A prefix the proxy strips is kept, so links point back through it.
+func TestPublicURLWithAPrefix(t *testing.T) {
+	flags := goodFlags()
+	flags.PublicURL = "https://mcp.example.com/telegram/"
+
+	cfg, err := Load(flags, envOf(goodEnv()))
+	if err != nil || cfg.PublicURL != "https://mcp.example.com/telegram" {
+		t.Errorf("Load = (%v, %v)", cfg, err)
+	}
 }
 
-func httpEnv() map[string]string {
-	env := baseEnv()
-	env[EnvAuthToken] = "token"
-	return env
+// A server that runs bots only needs no application credentials, but one of the two
+// without the other is a typo.
+func TestCredentials(t *testing.T) {
+	env := goodEnv()
+	delete(env, EnvAPIID)
+	delete(env, EnvAPIHash)
+	if cfg, err := Load(goodFlags(), envOf(env)); err != nil || cfg.APIID != 0 {
+		t.Errorf("a bot-only server = (%v, %v)", cfg, err)
+	}
+
+	env = goodEnv()
+	delete(env, EnvAPIHash)
+	if _, err := Load(goodFlags(), envOf(env)); err == nil {
+		t.Error("an API id without a hash was accepted")
+	}
+
+	env = goodEnv()
+	env[EnvAPIID] = "abc"
+	if _, err := Load(goodFlags(), envOf(env)); err == nil || !strings.Contains(err.Error(), EnvAPIID) {
+		t.Errorf("a non-numeric API id: %v", err)
+	}
+
+	if _, _, err := Credentials(envOf(map[string]string{})); err == nil {
+		t.Error("the login command was given no credentials and did not mind")
+	}
+	if id, hash, err := Credentials(envOf(goodEnv())); err != nil || id != 12345 || hash != "hash" {
+		t.Errorf("Credentials = (%d, %q, %v)", id, hash, err)
+	}
 }
 
-func TestPublicURLIsNormalised(t *testing.T) {
-	for raw, want := range map[string]string{
-		"https://mcp.example.com/telegram":  "https://mcp.example.com/telegram",
-		"https://mcp.example.com/telegram/": "https://mcp.example.com/telegram",
-		"https://mcp.example.com/":          "https://mcp.example.com",
-		"http://127.0.0.1:8815":             "http://127.0.0.1:8815",
-	} {
-		cfg, err := Load(httpFlags(raw), envMap(httpEnv()))
-		if err != nil {
-			t.Errorf("%q rejected: %v", raw, err)
-			continue
+// The lists of v0 are gone. A server that still has them set refuses to start, rather
+// than quietly ignore what somebody still believes is in force.
+func TestRetiredVariablesStopTheServer(t *testing.T) {
+	for _, name := range retiredEnv {
+		env := goodEnv()
+		env[name] = "123"
+
+		_, err := Load(goodFlags(), envOf(env))
+		if err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "page") {
+			t.Errorf("%s: %v", name, err)
 		}
-		if cfg.PublicURL != want {
-			t.Errorf("%q became %q, want %q", raw, cfg.PublicURL, want)
+		if err != nil && strings.Contains(err.Error(), "123") {
+			t.Errorf("%s: the refusal quotes the value", name)
+		}
+	}
+}
+
+func TestRequiredSettings(t *testing.T) {
+	cases := map[string]struct {
+		flags Flags
+		env   map[string]string
+		want  string
+	}{
+		"no token":       {goodFlags(), map[string]string{EnvAPIID: "1", EnvAPIHash: "h"}, EnvAuthToken},
+		"no address":     {Flags{SessionDir: "/s", PublicURL: "https://x"}, goodEnv(), "--address"},
+		"no session dir": {Flags{Address: "a", PublicURL: "https://x"}, goodEnv(), "--session-dir"},
+		"no public URL":  {Flags{Address: "a", SessionDir: "/s"}, goodEnv(), "--public-url"},
+	}
+
+	for name, c := range cases {
+		_, err := Load(c.flags, envOf(c.env))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }
 
 func TestPublicURLRefusals(t *testing.T) {
 	for _, raw := range []string{
-		"/telegram",
-		"mcp.example.com/telegram",
+		"mcp.example.com",
 		"ftp://mcp.example.com",
 		"https://",
 		"https://user:pass@mcp.example.com",
-		"https://mcp.example.com/telegram?x=1",
-		"https://mcp.example.com/telegram#top",
+		"https://mcp.example.com/?x=1",
+		"https://mcp.example.com/#top",
 		"https://mcp.example.com/%zz",
 	} {
-		if _, err := Load(httpFlags(raw), envMap(httpEnv())); err == nil {
+		flags := goodFlags()
+		flags.PublicURL = raw
+		if _, err := Load(flags, envOf(goodEnv())); err == nil {
 			t.Errorf("%q was accepted", raw)
 		}
 	}
+}
 
-	// The page is served over HTTP, so with stdio there is nowhere to put it.
-	flags := baseFlags()
-	flags.PublicURL = "https://mcp.example.com/telegram"
-	if _, err := Load(flags, envMap(baseEnv())); err == nil || !strings.Contains(err.Error(), TransportHTTP) {
-		t.Errorf("--public-url with stdio: %v", err)
+// The Access check is all three flags or none: two would look like a lock and open for
+// anyone.
+func TestAccessFlags(t *testing.T) {
+	flags := goodFlags()
+	flags.AccessTeamDomain = "example.cloudflareaccess.com"
+	flags.AccessAUD = "aud-tag"
+	flags.AccessEmail = "owner@example.com, second@example.com"
+
+	cfg, err := Load(flags, envOf(goodEnv()))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Access == nil || cfg.Access.AUD != "aud-tag" || len(cfg.Access.Emails) != 2 {
+		t.Errorf("Access is %+v", cfg.Access)
+	}
+
+	partial := flags
+	partial.AccessAUD = ""
+	if _, err := Load(partial, envOf(goodEnv())); err == nil || !strings.Contains(err.Error(), "go together") {
+		t.Errorf("two of three: %v", err)
+	}
+
+	bad := flags
+	bad.AccessEmail = "not-an-email"
+	if _, err := Load(bad, envOf(goodEnv())); err == nil || !strings.Contains(err.Error(), "Access") {
+		t.Errorf("a bad e-mail: %v", err)
 	}
 }
 
-func TestAPIIDMustBeNumeric(t *testing.T) {
-	env := baseEnv()
-	env[EnvAPIID] = "not-a-number"
-
-	_, err := Load(baseFlags(), envMap(env))
-	if err == nil {
-		t.Fatal("non-numeric api id was accepted")
-	}
-	if !strings.Contains(err.Error(), EnvAPIID) {
-		t.Errorf("error does not name %s: %v", EnvAPIID, err)
+func TestOSEnv(t *testing.T) {
+	t.Setenv("MCP_TELEGRAM_TEST_VARIABLE", "value")
+	if OSEnv("MCP_TELEGRAM_TEST_VARIABLE") != "value" {
+		t.Error("OSEnv does not read the environment")
 	}
 }

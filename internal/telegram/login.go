@@ -32,17 +32,17 @@ const (
 // It is a separate command rather than a step of starting the server: the code arrives in
 // the account owner's Telegram, so only they can complete it, and a server that waits for
 // a human at startup is a server that hangs. Run it once, and the session file carries the
-// authorisation from then on.
-func Login(ctx context.Context, opts UserOptions, in io.Reader, out io.Writer) error {
+// authorisation from then on. It answers who signed in.
+func Login(ctx context.Context, opts UserOptions, in io.Reader, out io.Writer) (*tg.User, error) {
 	if opts.SessionDir == "" {
-		return errors.New("session directory is required: the authorisation has to be saved somewhere")
+		return nil, errors.New("session directory is required: the authorisation has to be saved somewhere")
 	}
 
 	if err := os.MkdirAll(opts.SessionDir, 0o700); err != nil {
-		return fmt.Errorf("session directory %s: %w", opts.SessionDir, err)
+		return nil, fmt.Errorf("session directory %s: %w", opts.SessionDir, err)
 	}
 
-	err := login(ctx, opts, in, out)
+	user, err := login(ctx, opts, in, out)
 
 	// AUTH_RESTART means the attempt before this one died half way through, and Telegram
 	// will refuse every new code until the temporary key it was tied to is gone. That key
@@ -53,23 +53,24 @@ func Login(ctx context.Context, opts UserOptions, in io.Reader, out io.Writer) e
 
 		moved, resetErr := resetSession(opts.SessionDir)
 		if resetErr != nil {
-			return fmt.Errorf("%w (and the session file could not be moved aside: %v)", err, resetErr)
+			return nil, fmt.Errorf("%w (and the session file could not be moved aside: %v)", err, resetErr)
 		}
 		fmt.Fprintf(out, "the old session file was moved to %s, trying again\n", filepath.Base(moved))
 
 		return login(ctx, opts, in, out)
 	}
 
-	return err
+	return user, err
 }
 
-func login(ctx context.Context, opts UserOptions, in io.Reader, out io.Writer) error {
+func login(ctx context.Context, opts UserOptions, in io.Reader, out io.Writer) (*tg.User, error) {
 	client := telegram.NewClient(opts.APIID, opts.APIHash, telegram.Options{
 		SessionStorage: &session.FileStorage{Path: filepath.Join(opts.SessionDir, SessionFile)},
 		NoUpdates:      true,
 	})
 
-	return client.Run(ctx, func(ctx context.Context) error {
+	var user *tg.User
+	err := client.Run(ctx, func(ctx context.Context) error {
 		status, err := client.Auth().Status(ctx)
 		if err != nil {
 			return fmt.Errorf("checking authorization: %w", err)
@@ -80,6 +81,7 @@ func login(ctx context.Context, opts UserOptions, in io.Reader, out io.Writer) e
 		if status.Authorized {
 			fmt.Fprintf(out, "this session is already authorized as %s (id %d)\n",
 				userName(status.User), status.User.ID)
+			user = status.User
 			return nil
 		}
 
@@ -95,10 +97,12 @@ func login(ctx context.Context, opts UserOptions, in io.Reader, out io.Writer) e
 
 		fmt.Fprintf(out, "signed in as %s (id %d, username %q)\n",
 			userName(self), self.ID, self.Username)
-		fmt.Fprintf(out, "session saved to %s\n", filepath.Join(opts.SessionDir, SessionFile))
+		user = self
 
 		return nil
 	})
+
+	return user, err
 }
 
 // authClient is the part of gotd's auth client this flow uses. Declared as an interface so

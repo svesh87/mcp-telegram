@@ -100,7 +100,7 @@ type botMessage struct {
 	Sticker   *botFile  `json:"sticker"`
 }
 
-// convert maps a Bot API message into the shape the user identity returns, so a caller
+// convert maps a Bot API message into the shape an account returns, so a caller
 // reading one chat as the bot and another as the account gets the same fields in the
 // same places.
 func (m *botMessage) convert() Message {

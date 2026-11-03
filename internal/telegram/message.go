@@ -1,6 +1,6 @@
-// Package telegram reaches Telegram as two separate identities: a user account over
-// MTProto and a bot over the Bot API. Both answer in the same message shape, so a
-// caller reading one chat does not have to know which identity fetched it.
+// Package telegram reaches Telegram as user accounts over MTProto and as bots over the Bot
+// API. Both answer in the same message shape, so a caller reading one chat does not have
+// to know which of them fetched it.
 package telegram
 
 import (
@@ -17,15 +17,18 @@ import (
 // returned text only, which meant every real question needed a second pass over the
 // same history.
 type Message struct {
-	ID               int          `json:"id"`
-	ChatID           int64        `json:"chat_id"`
-	Date             time.Time    `json:"date"`
-	Edited           *time.Time   `json:"edited,omitempty"`
-	Author           Author       `json:"author"`
-	Text             string       `json:"text,omitempty"`
-	ReplyToMessageID int          `json:"reply_to_message_id,omitempty"`
-	Attachments      []Attachment `json:"attachments,omitempty"`
-	Outgoing         bool         `json:"outgoing,omitempty"`
+	ID               int        `json:"id"`
+	ChatID           int64      `json:"chat_id"`
+	Date             time.Time  `json:"date"`
+	Edited           *time.Time `json:"edited,omitempty"`
+	Author           Author     `json:"author"`
+	Text             string     `json:"text,omitempty"`
+	ReplyToMessageID int        `json:"reply_to_message_id,omitempty"`
+	// ThreadID is the thread the message belongs to: its forum topic, or the post whose
+	// comments it is part of. It is how a plain history read tells topics apart.
+	ThreadID    int          `json:"thread_id,omitempty"`
+	Attachments []Attachment `json:"attachments,omitempty"`
+	Outgoing    bool         `json:"outgoing,omitempty"`
 	// Service holds the kind of a service message ("someone joined the group"), which
 	// carries no text but does carry meaning when reading a history in order.
 	Service string `json:"service,omitempty"`
@@ -35,6 +38,43 @@ type Message struct {
 	// Links are the addresses hidden behind words in the text. Telegram keeps them beside
 	// the message rather than in it, so a caller reading only the text would never see them.
 	Links []Link `json:"links,omitempty"`
+	// Link opens the message in a Telegram client, for chats that have links: public ones
+	// by username, private supergroups and channels by number. Others have none.
+	Link string `json:"link,omitempty"`
+}
+
+// threadOf reads the thread a message belongs to off its reply header. In a forum, a
+// message that answers nobody in particular points straight at its topic.
+func threadOf(header *tg.MessageReplyHeader) int {
+	switch {
+	case header.ReplyToTopID != 0:
+		return header.ReplyToTopID
+	case header.ForumTopic:
+		return header.ReplyToMsgID
+	default:
+		return 0
+	}
+}
+
+// MessageLink builds the address of a message in a Telegram client, or "" for a chat that
+// has none: a person or a basic group. A public chat is reached by its username; a private
+// supergroup or channel by its plain number, which only its members can open.
+func MessageLink(chat Chat, messageID, threadID int) string {
+	var base string
+	switch {
+	case chat.Username != "" && chat.Kind != ChatKindUser:
+		base = "https://t.me/" + chat.Username
+	case ChatKindOf(chat.ID) == ChatKindChannel:
+		base = fmt.Sprintf("https://t.me/c/%d", -chat.ID-1_000_000_000_000)
+	default:
+		return ""
+	}
+
+	link := fmt.Sprintf("%s/%d", base, messageID)
+	if threadID != 0 && threadID != messageID {
+		link += fmt.Sprintf("?thread=%d", threadID)
+	}
+	return link
 }
 
 // Link is an address the text does not spell out: the words a reader sees, and where they
@@ -62,6 +102,11 @@ type Attachment struct {
 	FileName string `json:"file_name,omitempty"`
 	MimeType string `json:"mime_type,omitempty"`
 	Size     int64  `json:"size,omitempty"`
+	// Width and Height are a picture's or a video's, and Duration a recording's in
+	// seconds, when Telegram says.
+	Width    int     `json:"width,omitempty"`
+	Height   int     `json:"height,omitempty"`
+	Duration float64 `json:"duration,omitempty"`
 	// FileID identifies the file for a download. On MTProto it is the document or photo
 	// identifier; on the Bot API it is the opaque file_id.
 	FileID string `json:"file_id,omitempty"`
@@ -242,6 +287,11 @@ func ConvertMessage(raw tg.MessageClass, chatID int64, entities *Entities) (Mess
 
 		if header, ok := m.ReplyTo.(*tg.MessageReplyHeader); ok {
 			message.ReplyToMessageID = header.ReplyToMsgID
+			message.ThreadID = threadOf(header)
+			// A message straight in a topic answers the topic, not a person.
+			if header.ForumTopic && header.ReplyToTopID == 0 {
+				message.ReplyToMessageID = 0
+			}
 		}
 
 		if m.Media != nil {
@@ -270,6 +320,11 @@ func ConvertMessage(raw tg.MessageClass, chatID int64, entities *Entities) (Mess
 		// together with which message was pinned.
 		if header, ok := m.ReplyTo.(*tg.MessageReplyHeader); ok {
 			message.ReplyToMessageID = header.ReplyToMsgID
+			message.ThreadID = threadOf(header)
+		}
+		// The message that opens a topic is the topic: its identifier is the topic's.
+		if _, ok := m.Action.(*tg.MessageActionTopicCreate); ok {
+			message.ThreadID = m.ID
 		}
 
 		return message, true
@@ -285,9 +340,10 @@ func ConvertMessage(raw tg.MessageClass, chatID int64, entities *Entities) (Mess
 func ConvertMedia(media tg.MessageMediaClass) (Attachment, bool) {
 	switch m := media.(type) {
 	case *tg.MessageMediaPhoto:
-		attachment := Attachment{Kind: KindPhoto}
+		attachment := Attachment{Kind: KindPhoto, MimeType: "image/jpeg"}
 		if photo, ok := m.Photo.(*tg.Photo); ok {
 			attachment.FileID = fmt.Sprint(photo.ID)
+			attachment.Width, attachment.Height, attachment.Size = largestPhotoDimensions(photo.Sizes)
 		}
 		return attachment, true
 
@@ -304,6 +360,16 @@ func ConvertMedia(media tg.MessageMediaClass) (Attachment, bool) {
 		attachment.Size = doc.Size
 		attachment.Kind = documentKind(doc)
 		attachment.FileName = documentFileName(doc)
+		for _, attribute := range doc.Attributes {
+			switch a := attribute.(type) {
+			case *tg.DocumentAttributeImageSize:
+				attachment.Width, attachment.Height = a.W, a.H
+			case *tg.DocumentAttributeVideo:
+				attachment.Width, attachment.Height, attachment.Duration = a.W, a.H, a.Duration
+			case *tg.DocumentAttributeAudio:
+				attachment.Duration = float64(a.Duration)
+			}
+		}
 
 		return attachment, true
 
@@ -318,8 +384,41 @@ func ConvertMedia(media tg.MessageMediaClass) (Attachment, bool) {
 	case *tg.MessageMediaEmpty:
 		return Attachment{}, false
 	default:
-		return Attachment{Kind: KindOther}, true
+		// Stories, dice, invoices, giveaways, paid media and whatever Telegram adds next
+		// are named by what they are rather than lumped together as "other".
+		return Attachment{Kind: mediaName(media)}, true
 	}
+}
+
+// mediaName turns a media type into a kind: "messageMediaPaidMedia" becomes "paid_media".
+func mediaName(media tg.MessageMediaClass) string {
+	name := strings.TrimPrefix(media.TypeName(), "messageMedia")
+	if name == "" || name == media.TypeName() {
+		return KindOther
+	}
+	return snake(name)
+}
+
+// largestPhotoDimensions answers the dimensions and size of a photo's largest size.
+func largestPhotoDimensions(sizes []tg.PhotoSizeClass) (int, int, int64) {
+	width, height, size := 0, 0, int64(0)
+	for _, raw := range sizes {
+		switch s := raw.(type) {
+		case *tg.PhotoSize:
+			if s.W*s.H > width*height {
+				width, height, size = s.W, s.H, int64(s.Size)
+			}
+		case *tg.PhotoSizeProgressive:
+			if s.W*s.H > width*height {
+				width, height = s.W, s.H
+				size = 0
+				if len(s.Sizes) > 0 {
+					size = int64(s.Sizes[len(s.Sizes)-1])
+				}
+			}
+		}
+	}
+	return width, height, size
 }
 
 // LinksOf pulls the hidden addresses out of a message.
@@ -401,7 +500,11 @@ func serviceName(action tg.MessageActionClass) string {
 	if name == "" {
 		return "unknown"
 	}
+	return snake(name)
+}
 
+// snake turns a schema name into the words of a field: "ChatAddUser" into "chat_add_user".
+func snake(name string) string {
 	var out strings.Builder
 	for i, symbol := range name {
 		if symbol >= 'A' && symbol <= 'Z' {

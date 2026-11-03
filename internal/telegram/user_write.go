@@ -21,7 +21,7 @@ type Sent struct {
 //
 // Whether this may be called at all is decided before it: the write tools are only
 // registered when the server was started with writing enabled, and the chat is checked
-// against the write list. This function performs, it does not authorise.
+// against the account's rules. This function performs, it does not authorise.
 func (u *UserClient) SendMessage(ctx context.Context, chatID int64, text string, replyTo int) (Sent, error) {
 	if err := u.Wait(ctx); err != nil {
 		return Sent{}, err
@@ -36,7 +36,7 @@ func (u *UserClient) SendMessage(ctx context.Context, chatID int64, text string,
 		return Sent{}, err
 	}
 
-	builder := message.NewSender(u.raw).To(peer).CloneBuilder()
+	builder := message.NewSender(u.api()).To(peer).CloneBuilder()
 	if replyTo > 0 {
 		builder = builder.Reply(replyTo)
 	}
@@ -65,7 +65,7 @@ func (u *UserClient) SendFile(ctx context.Context, chatID int64, file OutgoingFi
 		return Sent{}, err
 	}
 
-	upload, err := uploader.NewUploader(u.raw).FromBytes(ctx, name, content)
+	upload, err := uploader.NewUploader(u.api()).FromBytes(ctx, name, content)
 	if err != nil {
 		return Sent{}, fmt.Errorf("uploading %s: %w", name, err)
 	}
@@ -75,7 +75,7 @@ func (u *UserClient) SendFile(ctx context.Context, chatID int64, file OutgoingFi
 		document = message.UploadedDocument(upload, styling.Plain(caption)).Filename(name)
 	}
 
-	updates, err := message.NewSender(u.raw).To(peer).Media(ctx, document)
+	updates, err := message.NewSender(u.api()).To(peer).Media(ctx, document)
 	if err != nil {
 		return Sent{}, fmt.Errorf("sending %s to chat %d: %w", name, chatID, err)
 	}

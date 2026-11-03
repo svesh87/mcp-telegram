@@ -19,8 +19,9 @@ import (
 
 // The web login is the same sign-in as the login command, split into the requests a
 // browser makes: one for the phone number, one for the code, one for the two-factor
-// password. It runs on the connection the server already holds, so the account works as
-// soon as it is signed in, and no second client ever opens the session file.
+// password. It runs on the connection the server already holds for the account, so the
+// account works as soon as it is signed in, and no second client ever opens its session
+// file. Every account has its own, so signing one in never disturbs another.
 //
 // What a person types is never logged and never written anywhere. The phone number and
 // the code hash live in memory for the length of one attempt, tied to a random flow
@@ -55,18 +56,6 @@ type LoginStep struct {
 	Notice string
 }
 
-// Account is the state of the user identity in words the login page can show. It never
-// carries the phone number.
-type Account struct {
-	SignedIn bool
-	Name     string
-	Username string
-	// CanSignIn says the connection is up and waiting for a sign-in.
-	CanSignIn bool
-	// Problem says why signing in is not possible right now.
-	Problem string
-}
-
 // webFlow is one attempt in progress.
 type webFlow struct {
 	id       string
@@ -91,8 +80,10 @@ type WebLogin struct {
 	client func() (authClient, error)
 	// signedIn is told who signed in.
 	signedIn func(*tg.User)
-	// account reports the identity's state.
+	// account reports the account's state.
 	account func() Account
+	// restart sets a stale session aside and connects again, for AUTH_RESTART.
+	restart func()
 
 	now    func() time.Time
 	random io.Reader
@@ -103,67 +94,48 @@ type WebLogin struct {
 	flow *webFlow
 }
 
-// WebLogin returns the sign-in for the login page, or nil when the client was built
-// without one.
+// WebLogin returns the sign-in for the page. One per account, kept for as long as the
+// account is: the attempt in progress lives in it.
 func (u *UserClient) WebLogin() *WebLogin {
-	if u.loginNeeded == nil {
-		return nil
-	}
-
-	return &WebLogin{
-		client:   u.authForLogin,
-		signedIn: u.markSignedIn,
-		account:  u.Account,
-		now:      time.Now,
-		random:   rand.Reader,
-	}
-}
-
-// Account says who the session belongs to, or what stands in the way of signing in.
-func (u *UserClient) Account() Account {
 	u.mu.Lock()
-	self := u.self
-	u.mu.Unlock()
+	defer u.mu.Unlock()
 
-	if self != nil {
-		return Account{SignedIn: true, Name: userName(self), Username: self.Username}
+	if u.web == nil {
+		u.web = &WebLogin{
+			client:   u.authForLogin,
+			signedIn: u.markSignedIn,
+			account:  u.Account,
+			restart:  u.restartSignIn,
+			now:      time.Now,
+			random:   rand.Reader,
+		}
 	}
-
-	select {
-	case <-u.signedIn:
-		// Signed in, though Telegram did not say as whom.
-		return Account{SignedIn: true}
-	case <-u.done:
-		return Account{Problem: u.stopped().Error()}
-	default:
-	}
-
-	select {
-	case <-u.loginNeeded:
-		return Account{CanSignIn: true}
-	default:
-		return Account{Problem: "still connecting to Telegram, reload the page in a moment"}
-	}
+	return u.web
 }
 
 func (u *UserClient) authForLogin() (authClient, error) {
 	account := u.Account()
 	switch {
 	case account.SignedIn:
-		return nil, errors.New("this session is already signed in")
+		return nil, errors.New("this account is already signed in")
 	case !account.CanSignIn:
 		return nil, errors.New(account.Problem)
 	}
 
-	return u.client.Auth(), nil
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.conn.Auth(), nil
 }
 
-// markSignedIn lets Run carry on past the sign-in. Only the first report counts.
+// markSignedIn lets the waiting connection carry on past the sign-in. The report is held
+// for the connection that is waiting; a new connection forgets it and asks Telegram afresh.
 func (u *UserClient) markSignedIn(user *tg.User) {
-	u.signOnce.Do(func() {
-		u.setSelf(user)
-		close(u.signedIn)
-	})
+	u.setSelf(user)
+
+	select {
+	case u.signal <- user:
+	default:
+	}
 }
 
 // Account says who the session belongs to.
@@ -189,7 +161,7 @@ func (w *WebLogin) Start(ctx context.Context, phone string) (LoginStep, error) {
 
 	sent, err := client.SendCode(ctx, phone, auth.SendCodeOptions{})
 	if err != nil {
-		return LoginStep{}, sendCodeFailure(err)
+		return LoginStep{}, w.sendCodeFailure(err)
 	}
 
 	switch sent := sent.(type) {
@@ -415,13 +387,20 @@ func (w *WebLogin) newID() (string, error) {
 	return hex.EncodeToString(raw), nil
 }
 
-// sendCodeFailure words a refusal to send the code. AUTH_RESTART cannot be fixed from
-// here: the stale attempt is tied to the key of the connection this server holds, and only
-// the login command can set that key aside.
-func sendCodeFailure(err error) error {
+// sendCodeFailure words a refusal to send the code.
+//
+// AUTH_RESTART means an earlier attempt died half way, and Telegram refuses every new code
+// until the temporary key that attempt was tied to is gone. The key lives in the account's
+// session file, and an unauthorised session file is worth nothing, so the account's
+// connection is dropped, the file set aside, and a fresh connection made, which is what
+// the login command does too. The owner only has to send the code again.
+func (w *WebLogin) sendCodeFailure(err error) error {
 	if tgerr.Is(err, "AUTH_RESTART") {
-		return fmt.Errorf("Telegram wants the login started over because an earlier attempt did not finish: "+
-			"stop the server and run \"mcp-telegram login\" once with the same --session-dir (%w)", err)
+		if w.restart != nil {
+			w.restart()
+		}
+		return errors.New("Telegram wanted the sign-in started over because an earlier attempt did not finish; " +
+			"the stale session has been set aside: wait a few seconds and send the code again")
 	}
 	return fmt.Errorf("send code: %w", err)
 }

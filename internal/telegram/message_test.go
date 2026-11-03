@@ -206,7 +206,9 @@ func TestMediaKinds(t *testing.T) {
 		{"a contact", &tg.MessageMediaContact{}, KindContact, true},
 		{"a poll", &tg.MessageMediaPoll{}, KindPoll, true},
 		{"nothing", &tg.MessageMediaEmpty{}, "", false},
-		{"something this server has no name for", &tg.MessageMediaGame{}, KindOther, true},
+		{"a game, named by what it is", &tg.MessageMediaGame{}, "game", true},
+		{"paid media", &tg.MessageMediaPaidMedia{}, "paid_media", true},
+		{"a story", &tg.MessageMediaStory{}, "story", true},
 		{"a photo that is gone", &tg.MessageMediaPhoto{}, KindPhoto, true},
 		{"a document that is gone", &tg.MessageMediaDocument{}, KindDocument, true},
 	}

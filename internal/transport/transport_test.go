@@ -25,7 +25,7 @@ func handlerUnderTest(t *testing.T) http.Handler {
 	return NewHandler(mcpServer, testToken)
 }
 
-// This server can read and write Telegram as its configured identities, so anything
+// This server can read and write Telegram as its accounts and bots, so anything
 // short of the exact token must be turned away. On loopback the caller is any local
 // process, not only the agent.
 func TestMCPEndpointRejectsEverythingButTheToken(t *testing.T) {

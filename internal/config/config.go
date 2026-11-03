@@ -10,59 +10,59 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/svesh87/mcp-telegram/internal/access"
+	"github.com/svesh87/mcp-telegram/internal/cfaccess"
 )
 
-// Transport names accepted by the --transport flag.
+// Environment variables. Only secrets live here: the application credentials and the
+// bearer. Accounts, bots and their access are kept by the server itself and set on its
+// page.
 const (
-	TransportStdio = "stdio"
-	TransportHTTP  = "streamable-http"
-)
-
-// Environment variables. Chat lists live here rather than in a file so they sit with
-// the rest of the secrets in one pass entry, and so a public repository never has to
-// carry an example that looks like a real list.
-const (
-	EnvAPIID    = "TELEGRAM_API_ID"
-	EnvAPIHash  = "TELEGRAM_API_HASH"
-	EnvBotToken = "TELEGRAM_BOT_TOKEN"
-
-	EnvUserRead  = "TELEGRAM_USER_READ_CHATS"
-	EnvUserWrite = "TELEGRAM_USER_WRITE_CHATS"
-	EnvBotRead   = "TELEGRAM_BOT_READ_CHATS"
-	EnvBotWrite  = "TELEGRAM_BOT_WRITE_CHATS"
-
+	EnvAPIID     = "TELEGRAM_API_ID"
+	EnvAPIHash   = "TELEGRAM_API_HASH"
 	EnvAuthToken = "MCP_AUTH_TOKEN"
 )
 
+// retiredEnv are variables that configured access before v1. A server that finds one set
+// refuses to start: quietly ignoring a list somebody still believes in would be worse than
+// stopping, and the bot token among them must not stay in the environment for nothing.
+var retiredEnv = []string{
+	"TELEGRAM_USER_READ_CHATS",
+	"TELEGRAM_USER_WRITE_CHATS",
+	"TELEGRAM_BOT_READ_CHATS",
+	"TELEGRAM_BOT_WRITE_CHATS",
+	"TELEGRAM_BOT_TOKEN",
+}
+
 // Config is the validated configuration of one server process.
 type Config struct {
-	Identities  []access.Identity
-	Lists       access.Lists
-	APIID       int
-	APIHash     string
-	BotToken    string
+	// APIID and APIHash are shared by every account. Zero and empty mean the server runs
+	// bots only.
+	APIID   int
+	APIHash string
+
 	AllowWrite  bool
-	Transport   string
 	Address     string
 	AuthToken   string
 	SessionDir  string
 	DownloadDir string
-	// PublicURL is the absolute address the server is reached at from a browser, without a
-	// trailing slash. Empty means no login page.
+	// PublicURL is the absolute address the pages are reached at, without a trailing
+	// slash.
 	PublicURL string
+	// Access is the Cloudflare Access check on the pages. Nil means none.
+	Access *cfaccess.Config
 }
 
 // Flags are the command line values Load needs. Kept separate from parsing so tests
 // can build a configuration without touching the global flag set.
 type Flags struct {
-	Identities  string
-	AllowWrite  bool
-	Transport   string
-	Address     string
-	SessionDir  string
-	DownloadDir string
-	PublicURL   string
+	AllowWrite       bool
+	Address          string
+	SessionDir       string
+	DownloadDir      string
+	PublicURL        string
+	AccessTeamDomain string
+	AccessAUD        string
+	AccessEmail      string
 }
 
 // Env reads a variable. Tests substitute a map instead of touching the process
@@ -75,52 +75,83 @@ func OSEnv(key string) string { return os.Getenv(key) }
 // Load validates flags and environment together. Every failure is returned rather
 // than logged, so the caller decides how loudly to die.
 func Load(flags Flags, env Env) (*Config, error) {
-	identities, err := parseIdentities(flags.Identities)
-	if err != nil {
-		return nil, err
+	for _, name := range retiredEnv {
+		if env(name) != "" {
+			return nil, fmt.Errorf("%s is set, but accounts, bots and chat access are managed on the "+
+				"server's page since v1: remove it from the environment, add the bot and mark the chats "+
+				"on the page", name)
+		}
 	}
 
 	cfg := &Config{
-		Identities:  identities,
 		AllowWrite:  flags.AllowWrite,
-		Transport:   flags.Transport,
 		Address:     flags.Address,
 		SessionDir:  flags.SessionDir,
 		DownloadDir: flags.DownloadDir,
-		BotToken:    env(EnvBotToken),
-		APIHash:     env(EnvAPIHash),
 		AuthToken:   env(EnvAuthToken),
 	}
 
-	if err := loadLists(cfg, env); err != nil {
+	var err error
+	if cfg.APIID, cfg.APIHash, err = credentials(env, false); err != nil {
 		return nil, err
 	}
 
-	if err := loadCredentials(cfg, env); err != nil {
+	// The port reaches Telegram with this server's rights, and on loopback any local
+	// process can knock. Refusing to start beats serving quietly.
+	if cfg.AuthToken == "" {
+		return nil, fmt.Errorf("%s is required: refusing to serve without authentication", EnvAuthToken)
+	}
+	if cfg.Address == "" {
+		return nil, errors.New("--address is required")
+	}
+	if cfg.SessionDir == "" {
+		return nil, errors.New("--session-dir is required: the account sessions, the bot tokens and the " +
+			"access rules live there, and they have to outlive the container")
+	}
+
+	if cfg.PublicURL, err = parsePublicURL(flags.PublicURL); err != nil {
 		return nil, err
 	}
 
-	if err := validateTransport(cfg); err != nil {
-		return nil, err
-	}
-
-	if cfg.PublicURL, err = parsePublicURL(flags.PublicURL, cfg.Transport); err != nil {
+	if cfg.Access, err = parseAccess(flags); err != nil {
 		return nil, err
 	}
 
 	return cfg, nil
 }
 
-// parsePublicURL checks the address the login page builds its links from. Behind a proxy
-// that strips a path prefix the server cannot work it out for itself, so it is told, and a
-// value that would send a browser somewhere odd is refused at startup.
-func parsePublicURL(raw, transport string) (string, error) {
-	if raw == "" {
-		return "", nil
+// Credentials reads the application credentials, for the login command, which cannot do
+// without them.
+func Credentials(env Env) (int, string, error) {
+	return credentials(env, true)
+}
+
+// credentials reads both or neither: one without the other is a typo, not a choice.
+func credentials(env Env, required bool) (int, string, error) {
+	raw, hash := env(EnvAPIID), env(EnvAPIHash)
+
+	if raw == "" && hash == "" && !required {
+		return 0, "", nil
+	}
+	if raw == "" || hash == "" {
+		return 0, "", fmt.Errorf("accounts need both %s and %s", EnvAPIID, EnvAPIHash)
 	}
 
-	if transport != TransportHTTP {
-		return "", fmt.Errorf("--public-url needs --transport=%s: the login page is served over HTTP", TransportHTTP)
+	id, err := strconv.Atoi(raw)
+	if err != nil || id <= 0 {
+		return 0, "", fmt.Errorf("%s must be a number, got %q", EnvAPIID, raw)
+	}
+
+	return id, hash, nil
+}
+
+// parsePublicURL checks the address the pages build their links from. Behind a proxy that
+// strips a path prefix the server cannot work it out for itself, so it is told, and a
+// value that would send a browser somewhere odd is refused at startup.
+func parsePublicURL(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("--public-url is required: accounts, bots and chat access are managed on " +
+			"the server's page, and the page builds its links from this address")
 	}
 
 	parsed, err := url.Parse(raw)
@@ -137,121 +168,33 @@ func parsePublicURL(raw, transport string) (string, error) {
 	return strings.TrimRight(parsed.String(), "/"), nil
 }
 
-// parseIdentities accepts "user", "bot" or both, in any order. Running both is the
-// interesting case (one process, two actors, separate rights), but each alone is
-// legitimate: a bot-only server needs no phone login at all.
-func parseIdentities(raw string) ([]access.Identity, error) {
-	seen := map[access.Identity]bool{}
-	var identities []access.Identity
+// parseAccess reads the Cloudflare Access check: all three flags or none. Two out of three
+// would look like a lock and open for anyone.
+func parseAccess(flags Flags) (*cfaccess.Config, error) {
+	team := strings.TrimSpace(flags.AccessTeamDomain)
+	aud := strings.TrimSpace(flags.AccessAUD)
+	emails := strings.TrimSpace(flags.AccessEmail)
 
-	for _, field := range strings.Split(raw, ",") {
-		switch strings.TrimSpace(field) {
-		case "user":
-			if !seen[access.User] {
-				seen[access.User] = true
-				identities = append(identities, access.User)
-			}
-		case "bot":
-			if !seen[access.Bot] {
-				seen[access.Bot] = true
-				identities = append(identities, access.Bot)
-			}
-		case "":
-			continue
-		default:
-			return nil, fmt.Errorf("unknown identity %q: use user, bot, or both separated by a comma", field)
+	set := 0
+	for _, value := range []string{team, aud, emails} {
+		if value != "" {
+			set++
 		}
 	}
 
-	if len(identities) == 0 {
-		return nil, errors.New("no identities selected: use --identities=user, --identities=bot or --identities=user,bot")
-	}
-
-	return identities, nil
-}
-
-func loadLists(cfg *Config, env Env) error {
-	var err error
-
-	for _, list := range []struct {
-		name   string
-		target *[]int64
-	}{
-		{EnvUserRead, &cfg.Lists.UserRead},
-		{EnvUserWrite, &cfg.Lists.UserWrite},
-		{EnvBotRead, &cfg.Lists.BotRead},
-		{EnvBotWrite, &cfg.Lists.BotWrite},
-	} {
-		*list.target, err = access.ParseList(env(list.name))
-		if err != nil {
-			return fmt.Errorf("%s: %w", list.name, err)
-		}
-	}
-
-	// A server with write enabled but no write list would advertise writing tools
-	// that refuse every chat. Better to say so at startup.
-	if cfg.AllowWrite && len(cfg.Lists.UserWrite) == 0 && len(cfg.Lists.BotWrite) == 0 {
-		return fmt.Errorf("--allow-write is set but both write lists are empty: fill %s or %s",
-			EnvUserWrite, EnvBotWrite)
-	}
-
-	return nil
-}
-
-func loadCredentials(cfg *Config, env Env) error {
-	for _, identity := range cfg.Identities {
-		switch identity {
-		case access.User:
-			raw := env(EnvAPIID)
-			if raw == "" || cfg.APIHash == "" {
-				return fmt.Errorf("identity user needs %s and %s", EnvAPIID, EnvAPIHash)
-			}
-
-			id, err := strconv.Atoi(raw)
-			if err != nil {
-				return fmt.Errorf("%s must be a number, got %q", EnvAPIID, raw)
-			}
-			cfg.APIID = id
-
-			if cfg.SessionDir == "" {
-				return errors.New("identity user needs --session-dir: the MTProto session has to outlive the container")
-			}
-		case access.Bot:
-			if cfg.BotToken == "" {
-				return fmt.Errorf("identity bot needs %s", EnvBotToken)
-			}
-		}
-	}
-
-	return nil
-}
-
-func validateTransport(cfg *Config) error {
-	switch cfg.Transport {
-	case TransportStdio:
-		return nil
-	case TransportHTTP:
-		// The port reaches Telegram with this server's rights, and on loopback any
-		// local process can knock. Refusing to start beats serving quietly.
-		if cfg.AuthToken == "" {
-			return fmt.Errorf("%s is required with --transport=%s: refusing to serve without authentication",
-				EnvAuthToken, TransportHTTP)
-		}
-		if cfg.Address == "" {
-			return errors.New("--address is required with --transport=" + TransportHTTP)
-		}
-		return nil
+	switch set {
+	case 0:
+		return nil, nil
+	case 3:
 	default:
-		return fmt.Errorf("unknown transport %q: use %s or %s", cfg.Transport, TransportStdio, TransportHTTP)
+		return nil, errors.New("--access-team-domain, --access-aud and --access-email go together: " +
+			"give all three to check Cloudflare Access tokens on the pages, or none")
 	}
-}
 
-// Uses reports whether an identity is enabled.
-func (c *Config) Uses(identity access.Identity) bool {
-	for _, enabled := range c.Identities {
-		if enabled == identity {
-			return true
-		}
+	cfg := &cfaccess.Config{TeamDomain: team, AUD: aud, Emails: cfaccess.ParseEmails(emails)}
+	if _, err := cfaccess.New(*cfg); err != nil {
+		return nil, fmt.Errorf("Cloudflare Access: %w", err)
 	}
-	return false
+
+	return cfg, nil
 }

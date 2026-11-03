@@ -27,6 +27,28 @@ type fakeInvoker struct {
 	sentText string
 	fail     error
 
+	// resolved and invite answer contacts.resolveUsername and messages.checkChatInvite.
+	resolved   tg.PeerClass
+	resolveErr error
+	invite     tg.ChatInviteClass
+	inviteErr  error
+
+	// byID answers a request for messages by identifier.
+	byID []tg.MessageClass
+
+	// searchTop is the thread the last search asked for, repliesTo the threads read.
+	searchTop int
+	// positions, when set, answers single-message history pages as Telegram does.
+	positions func(offsetID, offsetDate int) tg.MessagesMessagesClass
+	repliesTo []int
+
+	// topics are handed out one page per messages.getForumTopics call.
+	topics        [][]tg.ForumTopicClass
+	topicCount    int
+	topicMessages []tg.MessageClass
+	topicsErr     error
+	topicOffsets  []int
+
 	historyOffsets []int
 	calls          []string
 }
@@ -40,6 +62,9 @@ func (f *fakeInvoker) Invoke(_ context.Context, input bin.Encoder, output bin.De
 	case *tg.MessagesGetHistoryRequest:
 		f.calls = append(f.calls, "getHistory")
 		f.historyOffsets = append(f.historyOffsets, request.OffsetID)
+		if f.positions != nil {
+			return f.answerPosition(output, request.OffsetID, request.OffsetDate)
+		}
 
 		var page []tg.MessageClass
 		if len(f.pages) > 0 {
@@ -50,7 +75,39 @@ func (f *fakeInvoker) Invoke(_ context.Context, input bin.Encoder, output bin.De
 
 	case *tg.MessagesSearchRequest:
 		f.calls = append(f.calls, "search")
+		f.searchTop = request.TopMsgID
 		return f.answerMessages(output, f.search)
+
+	case *tg.MessagesGetRepliesRequest:
+		f.calls = append(f.calls, "getReplies")
+		f.repliesTo = append(f.repliesTo, request.MsgID)
+		if f.positions != nil {
+			return f.answerPosition(output, request.OffsetID, request.OffsetDate)
+		}
+
+		var page []tg.MessageClass
+		if len(f.pages) > 0 {
+			page, f.pages = f.pages[0], f.pages[1:]
+		}
+		return f.answerMessages(output, page)
+
+	case *tg.MessagesGetForumTopicsRequest:
+		f.calls = append(f.calls, "getForumTopics")
+		f.topicOffsets = append(f.topicOffsets, request.OffsetTopic)
+		if f.topicsErr != nil {
+			return f.topicsErr
+		}
+
+		box, ok := output.(*tg.MessagesForumTopics)
+		if !ok {
+			f.t.Fatalf("getForumTopics wants %T", output)
+		}
+		var page []tg.ForumTopicClass
+		if len(f.topics) > 0 {
+			page, f.topics = f.topics[0], f.topics[1:]
+		}
+		*box = tg.MessagesForumTopics{Count: f.topicCount, Topics: page, Messages: f.topicMessages}
+		return nil
 
 	case *tg.MessagesGetDialogsRequest:
 		f.calls = append(f.calls, "getDialogs")
@@ -75,6 +132,60 @@ func (f *fakeInvoker) Invoke(_ context.Context, input bin.Encoder, output bin.De
 
 		return nil
 
+	case *tg.ContactsResolveUsernameRequest:
+		f.calls = append(f.calls, "resolveUsername:"+request.Username)
+		if f.resolveErr != nil {
+			return f.resolveErr
+		}
+
+		box, ok := output.(*tg.ContactsResolvedPeer)
+		if !ok {
+			f.t.Fatalf("resolveUsername wants %T", output)
+		}
+		*box = tg.ContactsResolvedPeer{Peer: f.resolved, Users: f.users, Chats: f.chats}
+		return nil
+
+	case *tg.MessagesCheckChatInviteRequest:
+		f.calls = append(f.calls, "checkChatInvite:"+request.Hash)
+		if f.inviteErr != nil {
+			return f.inviteErr
+		}
+
+		box, ok := output.(*tg.ChatInviteBox)
+		if !ok {
+			f.t.Fatalf("checkChatInvite wants %T", output)
+		}
+		box.ChatInvite = f.invite
+		return nil
+
+	case *tg.AuthLogOutRequest:
+		f.calls = append(f.calls, "logOut")
+		return nil
+
+	case *tg.MessagesGetForumTopicsByIDRequest:
+		f.calls = append(f.calls, "getForumTopicsByID")
+		if f.topicsErr != nil {
+			return f.topicsErr
+		}
+		box, ok := output.(*tg.MessagesForumTopics)
+		if !ok {
+			f.t.Fatalf("getForumTopicsByID wants %T", output)
+		}
+		var page []tg.ForumTopicClass
+		if len(f.topics) > 0 {
+			page = f.topics[0]
+		}
+		*box = tg.MessagesForumTopics{Topics: page}
+		return nil
+
+	case *tg.ChannelsGetMessagesRequest:
+		f.calls = append(f.calls, "getMessages")
+		return f.answerMessages(output, f.byID)
+
+	case *tg.MessagesGetMessagesRequest:
+		f.calls = append(f.calls, "getMessages")
+		return f.answerMessages(output, f.byID)
+
 	default:
 		f.t.Fatalf("nothing here answers %T", input)
 		return nil
@@ -94,6 +205,15 @@ func (f *fakeInvoker) answerMessages(output bin.Decoder, messages []tg.MessageCl
 		Chats:    f.chats,
 	}
 
+	return nil
+}
+
+func (f *fakeInvoker) answerPosition(output bin.Decoder, offsetID, offsetDate int) error {
+	box, ok := output.(*tg.MessagesMessagesBox)
+	if !ok {
+		f.t.Fatalf("a message request wants %T", output)
+	}
+	box.Messages = f.positions(offsetID, offsetDate)
 	return nil
 }
 
@@ -221,7 +341,7 @@ func TestSearchMarksTheAccountsOwnMessages(t *testing.T) {
 	client := wired(t, invoker)
 	client.selfID = 42
 
-	messages, err := client.Search(context.Background(), ChannelChatID(1111111111), "invoice", 5)
+	messages, err := client.Search(context.Background(), ChannelChatID(1111111111), "invoice", 5, 0)
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
@@ -276,13 +396,24 @@ func TestSearchInsideOneChat(t *testing.T) {
 	}
 
 	messages, err := wired(t, invoker).Search(context.Background(),
-		ChannelChatID(1111111111), "invoice", 5)
+		ChannelChatID(1111111111), "invoice", 5, 0)
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
 
 	if len(messages) != 2 || messages[0].ID != 20 {
 		t.Fatalf("the matches are %v", ids(messages))
+	}
+	if invoker.searchTop != 0 {
+		t.Errorf("a whole-chat search asked for thread %d", invoker.searchTop)
+	}
+
+	// Inside one thread the search carries the thread's top message.
+	if _, err := wired(t, invoker).Search(context.Background(), ChannelChatID(1111111111), "invoice", 5, 8); err != nil {
+		t.Fatal(err)
+	}
+	if invoker.searchTop != 8 {
+		t.Errorf("a thread search asked for thread %d", invoker.searchTop)
 	}
 }
 
@@ -293,7 +424,7 @@ func TestSearchLimitIsCapped(t *testing.T) {
 	// Telegram as they are.
 	for _, limit := range []int{0, -1, 1000} {
 		if _, err := wired(t, invoker).Search(context.Background(),
-			ChannelChatID(1111111111), "invoice", limit); err != nil {
+			ChannelChatID(1111111111), "invoice", limit, 0); err != nil {
 			t.Fatalf("Search with limit %d: %v", limit, err)
 		}
 	}
@@ -376,29 +507,32 @@ func TestSendFileOfSomethingThatIsNotThere(t *testing.T) {
 // Every read waits for the connection first, so a client that never came up answers with
 // the reason rather than with an empty result.
 func TestReadsWaitForTheConnection(t *testing.T) {
-	client := testClient()
-	client.err = ErrNotAuthorized
-	close(client.done)
+	client := broken(testClient())
+	ctx := context.Background()
 
-	if _, err := client.History(context.Background(), 1, HistoryOptions{}); !errors.Is(err, ErrNotAuthorized) {
-		t.Errorf("History answered %v", err)
+	calls := map[string]func() error{
+		"History": func() error { _, err := client.History(ctx, 1, HistoryOptions{}); return err },
+		"Search":  func() error { _, err := client.Search(ctx, 1, "x", 1, 0); return err },
+		"Topics":  func() error { _, err := client.Topics(ctx, 1); return err },
+		"Chats":   func() error { _, err := client.Chats(ctx); return err },
+		"Dialogs": func() error { _, err := client.Dialogs(ctx); return err },
+		"Info":    func() error { _, err := client.ChatInfo(ctx, 1); return err },
+		"Resolve": func() error {
+			_, err := client.ResolveChat(ctx, ChatRef{Kind: RefUsername, Username: "abc"})
+			return err
+		},
+		"Download": func() error {
+			_, err := client.Download(ctx, 1, 1, t.TempDir())
+			return err
+		},
+		"SendMessage": func() error { _, err := client.SendMessage(ctx, 1, "x", 0); return err },
+		"SendFile":    func() error { _, err := client.SendFile(ctx, 1, OutgoingFile{Path: "x"}, ""); return err },
+		"LogOut":      func() error { return client.LogOut(ctx) },
 	}
-	if _, err := client.Search(context.Background(), 1, "x", 1); !errors.Is(err, ErrNotAuthorized) {
-		t.Errorf("Search answered %v", err)
-	}
-	if _, err := client.Chats(context.Background()); !errors.Is(err, ErrNotAuthorized) {
-		t.Errorf("Chats answered %v", err)
-	}
-	if _, err := client.ChatInfo(context.Background(), 1); !errors.Is(err, ErrNotAuthorized) {
-		t.Errorf("ChatInfo answered %v", err)
-	}
-	if _, err := client.Download(context.Background(), 1, 1, t.TempDir()); !errors.Is(err, ErrNotAuthorized) {
-		t.Errorf("Download answered %v", err)
-	}
-	if _, err := client.SendMessage(context.Background(), 1, "x", 0); !errors.Is(err, ErrNotAuthorized) {
-		t.Errorf("SendMessage answered %v", err)
-	}
-	if _, err := client.SendFile(context.Background(), 1, OutgoingFile{Path: "x"}, ""); !errors.Is(err, ErrNotAuthorized) {
-		t.Errorf("SendFile answered %v", err)
+
+	for name, call := range calls {
+		if err := call(); !errors.Is(err, errDown) {
+			t.Errorf("%s answered %v, want the reason the connection is down", name, err)
+		}
 	}
 }

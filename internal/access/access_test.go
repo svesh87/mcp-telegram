@@ -1,160 +1,425 @@
 package access
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
-// The lists used across the tests. Identifiers are invented: negative values look
-// like Telegram supergroups, positive ones like private chats, and none of them
-// belong to a real chat.
-var testLists = Lists{
-	UserRead:  []int64{-1001, -1002},
-	UserWrite: []int64{-1003},
-	BotRead:   []int64{-2001},
-	BotWrite:  []int64{-2002},
-}
+// An account that moves under its user identifier takes its rules along; when the user
+// had rules already, each chat keeps the wider mode.
+func TestRename(t *testing.T) {
+	store, path := openTemp(t)
+	from, to := AccountOwner("global"), AccountOwner("100200300")
 
-// The whole point of four lists: every identity and mode pair is decided separately,
-// and a chat in one list grants nothing in another.
-func TestMatrix(t *testing.T) {
-	checker := New(testLists)
-
-	cases := []struct {
-		name     string
-		identity Identity
-		mode     Mode
-		chat     int64
-		want     bool
-	}{
-		{"user reads its read list", User, Read, -1001, true},
-		{"user reads its second read entry", User, Read, -1002, true},
-		{"user cannot write to a read-only chat", User, Write, -1001, false},
-		{"user writes to its write list", User, Write, -1003, true},
-		{"write implies read", User, Read, -1003, true},
-		{"bot reads its own list", Bot, Read, -2001, true},
-		{"bot cannot write to its read-only chat", Bot, Write, -2001, false},
-		{"bot writes to its write list", Bot, Write, -2002, true},
-		{"bot cannot read the user's chats", Bot, Read, -1001, false},
-		{"user cannot read the bot's chats", User, Read, -2001, false},
-		{"unknown chat is closed for the user", User, Read, -9999, false},
-		{"unknown chat is closed for the bot", Bot, Read, -9999, false},
+	if err := store.Rename(from, to); err != nil {
+		t.Fatalf("renaming nothing: %v", err)
 	}
 
+	for chat, mode := range map[int64]Mode{group: Read, person: Write} {
+		if _, err := store.Set(from, chat, mode, "t"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.Set(to, group, Write, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Set(to, person, Read, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Rename(from, to); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if store.Mode(to, group) != Write || store.Mode(to, person) != Write {
+		t.Error("the merge did not keep the wider modes")
+	}
+	if len(store.Rules(from)) != 0 {
+		t.Error("the old owner kept its rules")
+	}
+
+	reopened, err := Open(path)
+	if err != nil || reopened.Mode(to, person) != Write {
+		t.Errorf("the move was not saved: %v", err)
+	}
+
+	// A failed write leaves both owners as they were.
+	if _, err := store.Set(from, another, Read, ""); err != nil {
+		t.Fatal(err)
+	}
+	store.path = filepath.Join(t.TempDir(), "missing", FileName)
+	if err := store.Rename(from, to); err == nil {
+		t.Fatal("a rename into a missing directory succeeded")
+	}
+	if store.Mode(from, another) != Read || store.Mode(to, another) != None {
+		t.Error("a rename that was not saved is enforced")
+	}
+}
+
+// Describe keeps the titles and kinds current for every owner, writes only on a change,
+// and never touches a mode.
+func TestDescribe(t *testing.T) {
+	store, path := openTemp(t)
+	if _, err := store.Set(AccountOwner("1"), group, Write, "old title"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Set(BotOwner(5), group, Read, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Describe([]Chat{{ID: group, Title: "Armenia | Chat", Kind: "group"}, {ID: person, Title: "nobody"}}); err != nil {
+		t.Fatalf("Describe: %v", err)
+	}
+	for _, owner := range []Owner{AccountOwner("1"), BotOwner(5)} {
+		rules := store.Rules(owner)
+		if len(rules) != 1 || rules[0].Title != "Armenia | Chat" || rules[0].Kind != "group" {
+			t.Errorf("%s: %+v", owner, rules)
+		}
+	}
+	if store.Mode(AccountOwner("1"), group) != Write || store.Mode(BotOwner(5), group) != Read {
+		t.Error("describing changed a mode")
+	}
+	if reopened, err := Open(path); err != nil || reopened.Rules(BotOwner(5))[0].Kind != "group" {
+		t.Errorf("the description was not saved: %v", err)
+	}
+
+	// Nothing new is nothing written, even where the file cannot be written.
+	store.path = filepath.Join(t.TempDir(), "missing", FileName)
+	if err := store.Describe([]Chat{{ID: group, Title: "Armenia | Chat", Kind: "group"}}); err != nil {
+		t.Errorf("an unchanged description wrote: %v", err)
+	}
+	if err := store.Describe([]Chat{{ID: group, Title: "renamed"}}); err == nil {
+		t.Error("a description into a missing directory succeeded")
+	}
+	if store.Rules(AccountOwner("1"))[0].Title != "Armenia | Chat" {
+		t.Error("a description that was not saved is shown")
+	}
+}
+
+const (
+	group   = -1001111111111
+	person  = 42
+	another = -1002222222222
+)
+
+func openTemp(t *testing.T) (*Store, string) {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), FileName)
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	return store, path
+}
+
+func TestAnEmptyStoreAllowsNothing(t *testing.T) {
+	store, path := openTemp(t)
+
+	if store.Allowed(AccountOwner("global"), Read, group) {
+		t.Error("a chat with no rule is readable")
+	}
+	if len(store.Chats(BotOwner(1), Read)) != 0 {
+		t.Error("an empty store lists chats")
+	}
+	// Nothing is written until something changes.
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("an empty store wrote a file: %v", err)
+	}
+}
+
+// Write implies read, and nothing else implies anything.
+func TestModes(t *testing.T) {
+	store, _ := openTemp(t)
+	owner := AccountOwner("global")
+
+	if _, err := store.Set(owner, group, Read, "accounting"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if _, err := store.Set(owner, person, Write, "Anna"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	cases := []struct {
+		chat int64
+		mode Mode
+		want bool
+	}{
+		{group, Read, true},
+		{group, Write, false},
+		{person, Read, true},
+		{person, Write, true},
+		{another, Read, false},
+		{another, None, true},
+	}
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := checker.Allowed(c.identity, c.mode, c.chat); got != c.want {
-				t.Errorf("Allowed(%s, %s, %d) = %v, want %v", c.identity, c.mode, c.chat, got, c.want)
+		if got := store.Allowed(owner, c.mode, c.chat); got != c.want {
+			t.Errorf("Allowed(%d, %s) = %v, want %v", c.chat, c.mode, got, c.want)
+		}
+	}
+
+	if got := store.Chats(owner, Read); len(got) != 2 || got[0] != group {
+		t.Errorf("readable chats are %v", got)
+	}
+	if got := store.Chats(owner, Write); len(got) != 1 || got[0] != person {
+		t.Errorf("writable chats are %v", got)
+	}
+}
+
+// Rules belong to their owner: an account's chats are not a bot's, nor another account's.
+func TestOwnersAreSeparate(t *testing.T) {
+	store, _ := openTemp(t)
+
+	if _, err := store.Set(AccountOwner("global"), group, Write, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, owner := range []Owner{AccountOwner("srb"), BotOwner(555)} {
+		if store.Allowed(owner, Read, group) {
+			t.Errorf("%s got the rights of another owner", owner)
+		}
+	}
+}
+
+func TestCheckSaysWhatToDo(t *testing.T) {
+	store, _ := openTemp(t)
+	owner := BotOwner(555)
+	if _, err := store.Set(owner, group, Read, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Check(owner, Read, group); err != nil {
+		t.Errorf("an allowed read was refused: %v", err)
+	}
+
+	err := store.Check(owner, Write, group)
+	if err == nil || !strings.Contains(err.Error(), "read-only") || !strings.Contains(err.Error(), "bot 555") {
+		t.Errorf("a write to a read-only chat: %v", err)
+	}
+
+	err = store.Check(owner, Read, another)
+	if err == nil || !strings.Contains(err.Error(), "not allowed") || !strings.Contains(err.Error(), "page") {
+		t.Errorf("a read of an unknown chat: %v", err)
+	}
+}
+
+// Every change goes to disk before it applies, and a second process reading the file
+// sees exactly what the first one enforces.
+func TestChangesSurviveARestart(t *testing.T) {
+	store, path := openTemp(t)
+	at := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return at }
+
+	before, err := store.Set(AccountOwner("global"), group, Read, "accounting")
+	if err != nil || before != None {
+		t.Fatalf("Set = (%v, %v)", before, err)
+	}
+	before, err = store.Set(AccountOwner("global"), group, Write, "")
+	if err != nil || before != Read {
+		t.Fatalf("raising the mode = (%v, %v)", before, err)
+	}
+	if _, err := store.Set(BotOwner(555), another, Read, "news"); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("the file is not there: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("the file is %v, want 0600", info.Mode().Perm())
+	}
+
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if !reopened.Allowed(AccountOwner("global"), Write, group) || !reopened.Allowed(BotOwner(555), Read, another) {
+		t.Error("the rules did not survive")
+	}
+
+	rules := reopened.Rules(AccountOwner("global"))
+	if len(rules) != 1 || rules[0].Title != "accounting" || !rules[0].AddedAt.Equal(at) {
+		t.Errorf("the rule came back as %+v", rules)
+	}
+
+	// No temporary files are left behind.
+	entries, _ := os.ReadDir(filepath.Dir(path))
+	if len(entries) != 1 {
+		t.Errorf("the directory holds %d entries", len(entries))
+	}
+}
+
+func TestTakingAChatAway(t *testing.T) {
+	store, _ := openTemp(t)
+	owner := AccountOwner("global")
+	if _, err := store.Set(owner, group, Write, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := store.Set(owner, group, None, "")
+	if err != nil || before != Write {
+		t.Fatalf("Set none = (%v, %v)", before, err)
+	}
+	if store.Allowed(owner, Read, group) {
+		t.Error("the chat is still readable")
+	}
+
+	// Taking away what is not there is no change.
+	if before, err := store.Set(owner, another, None, ""); err != nil || before != None {
+		t.Errorf("removing nothing = (%v, %v)", before, err)
+	}
+}
+
+func TestForget(t *testing.T) {
+	store, path := openTemp(t)
+	if _, err := store.Set(AccountOwner("srb"), group, Write, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Set(BotOwner(7), group, Read, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Forget(AccountOwner("srb")); err != nil {
+		t.Fatalf("Forget: %v", err)
+	}
+	if err := store.Forget(BotOwner(7)); err != nil {
+		t.Fatalf("Forget: %v", err)
+	}
+	if err := store.Forget(BotOwner(8)); err != nil {
+		t.Fatalf("Forget of nothing: %v", err)
+	}
+
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.Allowed(AccountOwner("srb"), Read, group) || reopened.Allowed(BotOwner(7), Read, group) {
+		t.Error("forgotten rules came back")
+	}
+}
+
+func TestSetRefusesNonsense(t *testing.T) {
+	store, _ := openTemp(t)
+
+	if _, err := store.Set(AccountOwner("a"), 0, Read, ""); err == nil {
+		t.Error("chat 0 was accepted")
+	}
+	if _, err := store.Set(AccountOwner("a"), group, Mode(9), ""); err == nil {
+		t.Error("mode 9 was accepted")
+	}
+}
+
+// A file that cannot be written keeps the old rules in force, rather than enforcing what
+// will be gone after a restart.
+func TestAFailedWriteChangesNothing(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(filepath.Join(dir, "missing", FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.Set(AccountOwner("global"), group, Read, ""); err == nil {
+		t.Fatal("a write into a missing directory succeeded")
+	}
+	if store.Allowed(AccountOwner("global"), Read, group) {
+		t.Error("a rule that was never saved is enforced")
+	}
+
+	if err := os.MkdirAll(filepath.Join(dir, "missing"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Set(AccountOwner("global"), group, Read, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(dir, "missing")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Forget(AccountOwner("global")); err == nil {
+		t.Fatal("a forget into a missing directory succeeded")
+	}
+	if !store.Allowed(AccountOwner("global"), Read, group) {
+		t.Error("a forget that was never saved is enforced")
+	}
+}
+
+func TestOpenRefusesABrokenFile(t *testing.T) {
+	cases := map[string]string{
+		"not json":       "{",
+		"a bad mode":     `{"accounts":{"global":[{"id":1,"mode":"admin"}]}}`,
+		"a none rule":    `{"accounts":{"global":[{"id":1,"mode":"none"}]}}`,
+		"a bot by name":  `{"bots":{"helper":[{"id":1,"mode":"read"}]}}`,
+		"a mode number":  `{"accounts":{"global":[{"id":1,"mode":2}]}}`,
+		"a list of junk": `[]`,
+	}
+
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), FileName)
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Open(path); err == nil {
+				t.Error("a broken file was taken for a valid one")
 			}
 		})
 	}
-}
 
-// A refusal has to say which of the two situations it is, or the caller cannot tell a
-// missing chat from a chat it may only read.
-func TestCheckExplainsRefusals(t *testing.T) {
-	checker := New(testLists)
-
-	if err := checker.Check(User, Read, -1001); err != nil {
-		t.Errorf("allowed operation returned %v", err)
-	}
-
-	err := checker.Check(User, Write, -1001)
-	if err == nil {
-		t.Fatal("writing to a read-only chat was allowed")
-	}
-	if !strings.Contains(err.Error(), "read-only") {
-		t.Errorf("refusal does not mention that the chat is read-only: %v", err)
-	}
-
-	err = checker.Check(User, Read, -9999)
-	if err == nil {
-		t.Fatal("reading a chat outside every list was allowed")
-	}
-	if !strings.Contains(err.Error(), "not in any") {
-		t.Errorf("refusal does not mention that the chat is in no list: %v", err)
+	// A directory where the file should be cannot be read either.
+	if _, err := Open(t.TempDir()); err == nil {
+		t.Error("a directory was read as an access file")
 	}
 }
 
-func TestChatsListsWhatIsAllowed(t *testing.T) {
-	checker := New(testLists)
-
-	// Sorted, and with the write entry present because write implies read.
-	got := checker.Chats(User, Read)
-	want := []int64{-1003, -1002, -1001}
-	if len(got) != len(want) {
-		t.Fatalf("Chats(user, read) = %v, want %v", got, want)
+func TestOpenAcceptsAPartialFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	if err := os.WriteFile(path, []byte(`{"bots":{"555":[{"id":-100,"mode":"write"}]}}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("Chats(user, read) = %v, want %v", got, want)
-		}
+
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !store.Allowed(BotOwner(555), Write, -100) {
+		t.Error("the bot's rule was not read")
+	}
+	if _, err := store.Set(AccountOwner("global"), group, Read, ""); err != nil {
+		t.Errorf("an account could not be added to a file without accounts: %v", err)
 	}
 }
 
-func TestEmptyIdentityIsDetected(t *testing.T) {
-	checker := New(Lists{UserRead: []int64{-1001}})
-
-	if checker.Empty(User) {
-		t.Error("user has a read list but reads as empty")
+func TestModeWords(t *testing.T) {
+	for _, mode := range []Mode{None, Read, Write} {
+		parsed, err := ParseMode(mode.String())
+		if err != nil || parsed != mode {
+			t.Errorf("%s read back as (%v, %v)", mode, parsed, err)
+		}
 	}
-	if !checker.Empty(Bot) {
-		t.Error("bot has no lists at all but does not read as empty")
+	if Mode(7).String() != "unknown" {
+		t.Error("an unknown mode has a name")
+	}
+	if _, err := ParseMode("admin"); err == nil {
+		t.Error("admin was taken for a mode")
+	}
+	if _, err := None.MarshalText(); err == nil {
+		t.Error("none was stored as a rule")
 	}
 }
 
-func TestParseList(t *testing.T) {
-	cases := []struct {
-		raw     string
-		want    []int64
-		wantErr bool
-	}{
-		{"", nil, false},
-		{"-1001", []int64{-1001}, false},
-		{"-1001,-1002", []int64{-1001, -1002}, false},
-		{" -1001 , -1002 ", []int64{-1001, -1002}, false},
-		{"-1001,,-1002", []int64{-1001, -1002}, false},
-		{"123456789", []int64{123456789}, false},
-		// Names are refused on purpose: a chat title is renamed by whoever owns the
-		// chat, so a list of names is a list somebody else can widen.
-		{"@some_group", nil, true},
-		{"-1001,@some_group", nil, true},
-		{"not-a-number", nil, true},
+func TestOwnerNames(t *testing.T) {
+	if got := AccountOwner("global").String(); got != `account "global"` {
+		t.Errorf("an account is called %s", got)
 	}
-
-	for _, c := range cases {
-		got, err := ParseList(c.raw)
-		if c.wantErr {
-			if err == nil {
-				t.Errorf("ParseList(%q) accepted an invalid list", c.raw)
-			}
-			continue
-		}
-		if err != nil {
-			t.Errorf("ParseList(%q) returned %v", c.raw, err)
-			continue
-		}
-		if len(got) != len(c.want) {
-			t.Errorf("ParseList(%q) = %v, want %v", c.raw, got, c.want)
-			continue
-		}
-		for i := range c.want {
-			if got[i] != c.want[i] {
-				t.Errorf("ParseList(%q) = %v, want %v", c.raw, got, c.want)
-				break
-			}
-		}
+	if got := BotOwner(555).String(); got != "bot 555" {
+		t.Errorf("a bot is called %s", got)
 	}
 }
 
-// The message for a rejected name must explain why, since "expected a number" alone
-// looks like a bug in the caller's formatting.
-func TestParseListRefusesNamesLoudly(t *testing.T) {
-	_, err := ParseList("@some_group")
-	if err == nil {
-		t.Fatal("a chat name was accepted")
-	}
-	if !strings.Contains(err.Error(), "names") {
-		t.Errorf("error does not explain that names are refused: %v", err)
+func TestWriteFileAtomicIntoNowhere(t *testing.T) {
+	if err := WriteFileAtomic(filepath.Join(t.TempDir(), "no", "such", "file"), []byte("x")); err == nil {
+		t.Error("a file was written into a missing directory")
 	}
 }

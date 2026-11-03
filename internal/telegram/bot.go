@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -24,18 +25,17 @@ const BotAPI = "https://api.telegram.org"
 // here, and a call that hangs longer than this is a call nobody is waiting for any more.
 const botTimeout = 5 * time.Minute
 
-// BotOptions configures the bot identity.
+// BotOptions configures one bot.
 type BotOptions struct {
 	Token   string
 	BaseURL string
 	HTTP    *http.Client
 }
 
-// BotClient reaches Telegram as a bot over the Bot API.
+// BotClient reaches Telegram as one bot over the Bot API.
 //
-// A bot is a different actor from the account, not a lesser one: it sees only the chats
-// it was added to, but inside them it can write. That is why it carries its own two
-// access lists.
+// A bot is a different actor from an account, not a lesser one: it sees only the chats
+// it was added to, but inside them it can write. That is why it carries its own rules.
 type BotClient struct {
 	token string
 	base  string
@@ -45,7 +45,7 @@ type BotClient struct {
 // NewBot builds the client. Nothing is called until a tool asks for something.
 func NewBot(opts BotOptions) (*BotClient, error) {
 	if opts.Token == "" {
-		return nil, errors.New("bot token is required for the bot identity")
+		return nil, errors.New("a bot token is required")
 	}
 
 	base := opts.BaseURL
@@ -86,6 +86,41 @@ func (b *BotClient) ChatInfo(ctx context.Context, chatID int64) (Chat, error) {
 	return result.chat(), nil
 }
 
+// ResolveChat finds the chat a reference leads to, as the bot sees it. The Bot API takes
+// a public chat's @username as well as an identifier; an invite link it cannot open at all.
+func (b *BotClient) ResolveChat(ctx context.Context, ref ChatRef) (Chat, error) {
+	var chatID any
+	switch ref.Kind {
+	case RefID:
+		chatID = ref.ID
+	case RefUsername:
+		chatID = "@" + ref.Username
+	default:
+		return Chat{}, errors.New("a bot cannot open an invite link: pick the chat from an account's dialogs, " +
+			"or give its identifier")
+	}
+
+	var result botChat
+	if err := b.call(ctx, "getChat", map[string]any{"chat_id": chatID}, &result); err != nil {
+		return Chat{}, fmt.Errorf("the bot cannot see this chat: %w", err)
+	}
+
+	return result.chat(), nil
+}
+
+// Webhook answers where the bot's updates are delivered, if anywhere. A bot with a webhook
+// belongs to some other program: getUpdates does not work for it, and taking the webhook
+// down to make it work would break that program, so this server leaves such a bot alone.
+func (b *BotClient) Webhook(ctx context.Context) (string, error) {
+	var result struct {
+		URL string `json:"url"`
+	}
+	if err := b.call(ctx, "getWebhookInfo", nil, &result); err != nil {
+		return "", err
+	}
+	return result.URL, nil
+}
+
 // Updates reads messages sent to the bot.
 //
 // This is the whole of what a bot may read: the Bot API has no history, so a bot sees a
@@ -121,16 +156,17 @@ func (b *BotClient) Updates(ctx context.Context, offset, limit int) ([]Message, 
 	return messages, nil
 }
 
-// SendMessage sends text as the bot.
-func (b *BotClient) SendMessage(ctx context.Context, chatID int64, text string, replyTo int) (Sent, error) {
-	if text == "" {
-		return Sent{}, errors.New("refusing to send an empty message")
+// SendMessage sends text as the bot, plain or formatted as opts say.
+func (b *BotClient) SendMessage(ctx context.Context, chatID int64, text string, replyTo int, opts TextOptions) (Sent, error) {
+	if err := CheckText(text, opts); err != nil {
+		return Sent{}, err
 	}
 
 	payload := map[string]any{"chat_id": chatID, "text": text}
 	if replyTo > 0 {
 		payload["reply_to_message_id"] = replyTo
 	}
+	opts.payload(payload)
 
 	var result botMessage
 	if err := b.call(ctx, "sendMessage", payload, &result); err != nil {
@@ -138,6 +174,56 @@ func (b *BotClient) SendMessage(ctx context.Context, chatID int64, text string, 
 	}
 
 	return Sent{ChatID: chatID, MessageID: result.MessageID}, nil
+}
+
+// Edited is what an edit did.
+type Edited struct {
+	ChatID    int64 `json:"chat_id"`
+	MessageID int   `json:"message_id"`
+	// Unchanged says the message already read so: Telegram refuses such an edit, and
+	// for whoever asked it the message is as wanted.
+	Unchanged bool `json:"unchanged,omitempty"`
+}
+
+// EditMessage replaces the text of a message the bot sent.
+func (b *BotClient) EditMessage(ctx context.Context, chatID int64, messageID int, text string, opts TextOptions) (Edited, error) {
+	if messageID <= 0 {
+		return Edited{}, errors.New("message_id is required")
+	}
+	if err := CheckText(text, opts); err != nil {
+		return Edited{}, err
+	}
+
+	payload := map[string]any{"chat_id": chatID, "message_id": messageID, "text": text}
+	opts.payload(payload)
+
+	edited := Edited{ChatID: chatID, MessageID: messageID}
+	err := b.call(ctx, "editMessageText", payload, nil)
+	var refusal *BotError
+	if errors.As(err, &refusal) && strings.Contains(strings.ToLower(refusal.Description), "message is not modified") {
+		edited.Unchanged = true
+		return edited, nil
+	}
+	return edited, err
+}
+
+// PinMessage pins a message in a chat; silent pins without notifying the members.
+func (b *BotClient) PinMessage(ctx context.Context, chatID int64, messageID int, silent bool) error {
+	if messageID <= 0 {
+		return errors.New("message_id is required")
+	}
+	return b.call(ctx, "pinChatMessage", map[string]any{
+		"chat_id": chatID, "message_id": messageID, "disable_notification": silent,
+	}, nil)
+}
+
+// UnpinMessage unpins a message, or the latest pinned one when messageID is zero.
+func (b *BotClient) UnpinMessage(ctx context.Context, chatID int64, messageID int) error {
+	payload := map[string]any{"chat_id": chatID}
+	if messageID > 0 {
+		payload["message_id"] = messageID
+	}
+	return b.call(ctx, "unpinChatMessage", payload, nil)
 }
 
 // SendFile sends one file as the bot.
@@ -340,6 +426,9 @@ func (b *BotClient) post(ctx context.Context, method, contentType string, body i
 		Result      json.RawMessage `json:"result"`
 		Description string          `json:"description"`
 		ErrorCode   int             `json:"error_code"`
+		Parameters  struct {
+			RetryAfter int `json:"retry_after"`
+		} `json:"parameters"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return fmt.Errorf("the %s answer is not the JSON the Bot API documents (status %d)",
@@ -347,10 +436,12 @@ func (b *BotClient) post(ctx context.Context, method, contentType string, body i
 	}
 
 	if !envelope.OK {
-		if envelope.Description != "" {
-			return fmt.Errorf("%s: %s (error %d)", method, envelope.Description, envelope.ErrorCode)
+		code := envelope.ErrorCode
+		if code == 0 {
+			code = response.StatusCode
 		}
-		return fmt.Errorf("%s failed with status %d", method, response.StatusCode)
+		return &BotError{Method: method, Code: code, Description: envelope.Description,
+			RetryAfter: time.Duration(envelope.Parameters.RetryAfter) * time.Second}
 	}
 
 	if out == nil {
@@ -362,6 +453,22 @@ func (b *BotClient) post(ctx context.Context, method, contentType string, body i
 	}
 
 	return nil
+}
+
+// BotError is a refusal from the Bot API itself, as opposed to a request that never got
+// an answer. RetryAfter is set when Telegram asks to slow down (error 429).
+type BotError struct {
+	Method      string
+	Code        int
+	Description string
+	RetryAfter  time.Duration
+}
+
+func (e *BotError) Error() string {
+	if e.Description != "" {
+		return fmt.Sprintf("%s: %s (error %d)", e.Method, e.Description, e.Code)
+	}
+	return fmt.Sprintf("%s failed with status %d", e.Method, e.Code)
 }
 
 // maxBotResponse caps how much of an answer is read. Bot API answers are small; a
