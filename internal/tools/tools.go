@@ -26,7 +26,6 @@ import (
 
 	"github.com/svesh87/mcp-telegram/internal/access"
 	"github.com/svesh87/mcp-telegram/internal/feeds"
-	"github.com/svesh87/mcp-telegram/internal/notes"
 	"github.com/svesh87/mcp-telegram/internal/telegram"
 )
 
@@ -38,6 +37,8 @@ type Account interface {
 	Read(ctx context.Context, chatID int64, opts telegram.HistoryOptions) (telegram.HistoryPage, error)
 	Search(ctx context.Context, chatID int64, text string, limit, threadID int) ([]telegram.Message, error)
 	Count(ctx context.Context, chatID int64, part telegram.CountRange) (int, error)
+	LatestOf(ctx context.Context, chatIDs []int64) (map[int64]telegram.Latest, error)
+	ThreadLatest(ctx context.Context, chatID int64, threadID int) (telegram.Latest, error)
 	Topics(ctx context.Context, chatID int64) ([]telegram.Topic, error)
 	Media(ctx context.Context, chatID int64, messageID int) (telegram.MediaContent, error)
 	MessagesByID(ctx context.Context, chatID int64, ids []int) ([]telegram.Message, error)
@@ -90,18 +91,17 @@ type Options struct {
 	// ManageURL is the page where the owner adds accounts and bots and sets their rules,
 	// for answers that send a caller there.
 	ManageURL string
-	// Feeds and Notes are the cursors and journals agents keep on this server. Nil leaves
-	// their tools out.
+	// Feeds are the cursors agents keep on this server. Nil leaves their tools out.
 	Feeds *feeds.Store
-	Notes *notes.Journal
 }
 
 // registry carries the options into the handlers.
 type registry struct {
 	opts Options
-	// remaining keeps recent message counts, so a feed list asked often does not ask
-	// Telegram as often.
+	// remaining keeps recent message counts, and latest the newest messages of chats and
+	// threads, so a feed list asked often does not ask Telegram as often.
 	remaining countCache
+	latest    latestCache
 }
 
 // Register adds the tools.
@@ -125,9 +125,6 @@ func Register(srv *server.MCPServer, opts Options) error {
 	r.registerBot(srv)
 	if opts.Feeds != nil {
 		r.registerFeeds(srv)
-	}
-	if opts.Notes != nil {
-		r.registerNotes(srv)
 	}
 
 	return nil

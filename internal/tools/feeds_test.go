@@ -12,7 +12,6 @@ import (
 
 	"github.com/svesh87/mcp-telegram/internal/access"
 	"github.com/svesh87/mcp-telegram/internal/feeds"
-	"github.com/svesh87/mcp-telegram/internal/notes"
 	"github.com/svesh87/mcp-telegram/internal/telegram"
 )
 
@@ -23,11 +22,7 @@ func feedOptions(t *testing.T) Options {
 	if err != nil {
 		t.Fatal(err)
 	}
-	journal, err := notes.Open(filepath.Join(t.TempDir(), notes.Dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	opts.Feeds, opts.Notes = store, journal
+	opts.Feeds = store
 	return opts
 }
 
@@ -48,22 +43,30 @@ func call(t *testing.T, handler func(context.Context, mcpRequest) (*mcpResult, e
 func TestFeedToolsAreRegistered(t *testing.T) {
 	names := registeredTools(t, feedOptions(t))
 	for _, want := range []string{"telegram_feed_create", "telegram_feed_list", "telegram_feed_read", "telegram_feed_ack",
-		"telegram_feed_release", "telegram_notes_read", "telegram_notes_collections"} {
+		"telegram_feed_release"} {
 		if !contains(names, want) {
 			t.Errorf("%s is missing", want)
 		}
 	}
-	for _, writing := range []string{"telegram_feed_delete", "telegram_notes_append"} {
-		if contains(names, writing) {
-			t.Errorf("%s is registered without --allow-write", writing)
+	writing := []string{"telegram_feed_delete", "telegram_feed_split", "telegram_feed_merge"}
+	for _, name := range writing {
+		if contains(names, name) {
+			t.Errorf("%s is registered without --allow-write", name)
+		}
+	}
+	for _, name := range names {
+		if strings.Contains(name, "notes") {
+			t.Errorf("%s is still there", name)
 		}
 	}
 
 	opts := feedOptions(t)
 	opts.AllowWrite = true
 	names = registeredTools(t, opts)
-	if !contains(names, "telegram_feed_delete") || !contains(names, "telegram_notes_append") {
-		t.Error("the writing feed tools are missing with --allow-write")
+	for _, name := range writing {
+		if !contains(names, name) {
+			t.Errorf("%s is missing with --allow-write", name)
+		}
 	}
 
 	if contains(registeredTools(t, testOptions(t, testLists())), "telegram_feed_read") {
@@ -224,63 +227,6 @@ func TestFeedRefusals(t *testing.T) {
 	}
 	if result, _ := call(t, r.feedDelete, nil); !result.IsError {
 		t.Error("a delete without a feed answered")
-	}
-}
-
-func TestNotesTools(t *testing.T) {
-	opts := feedOptions(t)
-	r := &registry{opts: opts}
-
-	result, text := call(t, r.notesAppend, map[string]any{
-		"collection": "srb-cases", "source_feed": "srb",
-		"items": []any{map[string]any{"kind": "case", "text": "a"}, map[string]any{"kind": "tip"}},
-	})
-	if result.IsError || !strings.Contains(text, `"first_seq":1`) || !strings.Contains(text, `"last_seq":2`) {
-		t.Fatalf("append: %s", text)
-	}
-	// An object sent as JSON text is taken as the object; text of anything else is not.
-	if result, text := call(t, r.notesAppend, map[string]any{"collection": "srb-cases", "items": []any{`{"kind":"text"}`}}); result.IsError ||
-		!strings.Contains(text, `"first_seq":3`) {
-		t.Errorf("an object as text: %s", text)
-	}
-	if result, _ := call(t, r.notesAppend, map[string]any{"collection": "srb-cases", "items": []any{"[1]"}}); !result.IsError {
-		t.Error("JSON text of a list was taken as a record")
-	}
-
-	result, text = call(t, r.notesRead, map[string]any{"collection": "srb-cases", "filter": map[string]any{"kind": "tip"}})
-	if result.IsError || !strings.Contains(text, `"kind":"tip"`) || strings.Contains(text, `"kind":"case"`) ||
-		!strings.Contains(text, `"source_feed":"srb"`) {
-		t.Errorf("read: %s", text)
-	}
-
-	_, text = call(t, r.notesCollections, nil)
-	if !strings.Contains(text, `"name":"srb-cases"`) || !strings.Contains(text, `"count":3`) {
-		t.Errorf("collections: %s", text)
-	}
-
-	for name, args := range map[string]map[string]any{
-		"no collection":     {"items": []any{map[string]any{}}},
-		"items not a list":  {"collection": "x", "items": "a"},
-		"an item not a map": {"collection": "x", "items": []any{"a"}},
-		"a bad name":        {"collection": "Bad", "items": []any{map[string]any{}}},
-	} {
-		if result, _ := call(t, r.notesAppend, args); !result.IsError {
-			t.Errorf("append %s: answered", name)
-		}
-	}
-	for name, args := range map[string]map[string]any{
-		"no collection":      {},
-		"a filter not a map": {"collection": "x", "filter": "a"},
-		"a bad name":         {"collection": "Bad"},
-	} {
-		if result, _ := call(t, r.notesRead, args); !result.IsError {
-			t.Errorf("read %s: answered", name)
-		}
-	}
-
-	empty := feedOptions(t)
-	if _, text := call(t, (&registry{opts: empty}).notesCollections, nil); !strings.Contains(text, `"collections":[]`) {
-		t.Errorf("no collections: %s", text)
 	}
 }
 

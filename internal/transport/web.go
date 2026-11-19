@@ -16,7 +16,6 @@ import (
 	"github.com/svesh87/mcp-telegram/internal/access"
 	"github.com/svesh87/mcp-telegram/internal/cfaccess"
 	"github.com/svesh87/mcp-telegram/internal/feeds"
-	"github.com/svesh87/mcp-telegram/internal/notes"
 	"github.com/svesh87/mcp-telegram/internal/telegram"
 )
 
@@ -100,9 +99,8 @@ type Web struct {
 	Accounts  AccountManager
 	Bots      BotManager
 	Rules     *access.Store
-	// Feeds and Notes are shown on the accounts page when set.
+	// Feeds are shown on the accounts page when set.
 	Feeds *feeds.Store
-	Notes *notes.Journal
 	// Verifier checks the Cloudflare Access token on every page. Nil when the server was
 	// started without the --access-* flags.
 	Verifier *cfaccess.Verifier
@@ -146,8 +144,7 @@ func (web *Web) handler() http.Handler {
 
 	mux.HandleFunc("GET /feeds/{name}/delete", web.confirmDeleteFeed)
 	mux.HandleFunc("POST /feeds/{name}/delete", web.deleteFeed)
-	mux.HandleFunc("GET /notes/{name}/clear", web.confirmClearNotes)
-	mux.HandleFunc("POST /notes/{name}/clear", web.clearNotes)
+	mux.HandleFunc("POST /feeds/merge", web.mergeFeeds)
 	mux.HandleFunc("GET /bots/{id}/remove", web.confirmRemoveBot)
 	mux.HandleFunc("POST /bots/{id}/remove", web.removeBot)
 
@@ -243,7 +240,7 @@ var notices = map[string]string{
 	"saved":           "Сохранено.",
 	"refreshed":       "Список диалогов обновлён.",
 	"feed-deleted":    "Фид удалён.",
-	"notes-cleared":   "Коллекция очищена.",
+	"feeds-merged":    "Фиды объединены.",
 	"search-started":  "Поиск чатов бота запущен. Он идёт в фоне; обновите страницу, чтобы увидеть, сколько проверено.",
 }
 
@@ -274,11 +271,9 @@ type view struct {
 	// Forget is where the "убрать" buttons of the page post.
 	Forget string
 
-	// Feeds and Collections are the agents' cursors and journals, on the accounts page.
-	ShowFeeds   bool
-	Feeds       []feeds.Feed
-	ShowNotes   bool
-	Collections []notes.Collection
+	// Feeds are the agents' cursors, on the accounts page.
+	ShowFeeds bool
+	Feeds     []feeds.Feed
 
 	// BotChats is the list of chats the bot is known to be in, Search how its search is
 	// going, CheckedAt when the account dialogs were last walked for it, and QueueNote why
@@ -333,6 +328,12 @@ func (web *Web) render(w http.ResponseWriter, status int, name string, v view) {
 
 // accountsPage lists the accounts and the bots.
 func (web *Web) accountsPage(w http.ResponseWriter, r *http.Request) {
+	web.render(w, http.StatusOK, "accounts", web.accountsView(r))
+}
+
+// accountsView is what the accounts page shows, for the page itself and for a form on it
+// that has to be shown again with what went wrong.
+func (web *Web) accountsView(r *http.Request) view {
 	v := web.newView(r, "Telegram: аккаунты и боты")
 	v.AccountsEnabled = web.Accounts.Enabled()
 
@@ -343,8 +344,7 @@ func (web *Web) accountsPage(w http.ResponseWriter, r *http.Request) {
 	}
 	v.Bots = web.Bots.List()
 	web.progress(&v)
-
-	web.render(w, http.StatusOK, "accounts", v)
+	return v
 }
 
 func (web *Web) newAccountPage(w http.ResponseWriter, r *http.Request) {

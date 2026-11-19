@@ -74,7 +74,7 @@ h2 { font-size: 1.1rem; margin-top: 2rem; }
 nav { display: flex; gap: 1rem; color: GrayText; }
 p.lead, .muted { color: GrayText; }
 form.stack { display: grid; gap: .8rem; margin: 1rem 0; max-width: 34rem; }
-form.inline { display: flex; gap: .5rem; flex-wrap: wrap; align-items: end; margin: 1rem 0; }
+form.inline, div.inline { display: flex; gap: .5rem; flex-wrap: wrap; align-items: end; margin: 1rem 0; }
 label { display: grid; gap: .3rem; }
 input, select {
   font: inherit; padding: .4rem .6rem;
@@ -187,36 +187,29 @@ const accountsPage = `
 <h2>Фиды</h2>
 <p class="lead">Курсоры агентов по чатам: докуда прочитано и подтверждено. Чтение курсор не двигает, двигает подтверждение.</p>
 {{ if .Feeds }}
+<form method="post" action="{{ .Base }}/feeds/merge">
 <table>
-<tr><th>Фид</th><th>Чат</th><th>Курсор</th><th>Догнал</th><th>Аренда</th><th></th></tr>
+<tr><th></th><th>Фид</th><th>Чат</th><th>Курсор</th><th>Догнал</th><th>Аренда</th><th></th></tr>
 {{ range .Feeds }}<tr>
-  <td>{{ .Name }}<br><span class="muted">аккаунт {{ .Account }}</span></td>
+  <td><input type="checkbox" name="feed" value="{{ .Name }}" aria-label="объединить {{ .Name }}"></td>
+  <td>{{ .Name }}<br><span class="muted">аккаунт {{ .Account }}</span>{{ with .End }}<br><span class="muted">до {{ .Format "2006-01-02 15:04" }}</span>{{ end }}</td>
   <td class="id">{{ .ChatID }}{{ if .ThreadID }}<br>ветка {{ .ThreadID }}{{ end }}</td>
-  <td>{{ if .CursorID }}{{ .CursorID }}{{ with .CursorDate }}<br><span class="muted">{{ .Format "2006-01-02 15:04" }}</span>{{ end }}{{ else }}<span class="muted">ещё не подтверждено</span>{{ end }}</td>
+  <td>{{ if .Position }}{{ .Position }}{{ with .CursorDate }}<br><span class="muted">{{ .Format "2006-01-02 15:04" }}</span>{{ end }}{{ else }}<span class="muted">ещё не подтверждено</span>{{ end }}</td>
   <td>{{ if .CaughtUp }}да{{ else }}нет{{ end }}</td>
   <td>{{ if .Holder }}{{ .Holder }}{{ with .LeaseUntil }}<br><span class="muted">до {{ .Format "2006-01-02 15:04" }}</span>{{ end }}{{ else }}<span class="muted">свободен</span>{{ end }}</td>
   <td><a href="{{ $.Base }}/feeds/{{ .Name }}/delete">удалить</a></td>
 </tr>
 {{ end }}
 </table>
+<p class="muted">Отмеченные срезы одного чата или ветки, которые все догнали и свободны, станут одним фидом с курсором самого нового из них; сами срезы удаляются.</p>
+<div class="inline">
+  <label>Имя нового фида
+    <input name="name" autocomplete="off" placeholder="общая часть имён без -N">
+  </label>
+  <button type="submit">Объединить</button>
+</div>
+</form>
 {{ else }}<p class="muted">Фидов пока нет.</p>{{ end }}
-{{ end }}
-
-{{ if .ShowNotes }}
-<h2>Заметки</h2>
-{{ if .Collections }}
-<table>
-<tr><th>Коллекция</th><th>Записей</th><th>Последний номер</th><th>Последняя запись</th><th></th></tr>
-{{ range .Collections }}<tr>
-  <td>{{ .Name }}</td>
-  <td>{{ .Count }}</td>
-  <td>{{ .LastSeq }}</td>
-  <td>{{ with .LastCreatedAt }}{{ .Format "2006-01-02 15:04" }}{{ end }}</td>
-  <td><a href="{{ $.Base }}/notes/{{ .Name }}/clear">очистить</a></td>
-</tr>
-{{ end }}
-</table>
-{{ else }}<p class="muted">Коллекций пока нет.</p>{{ end }}
 {{ end }}
 {{ end }}
 `
@@ -229,19 +222,6 @@ const deleteFeedPage = `
     <input name="confirm" autocomplete="off" required>
   </label>
   <button type="submit" class="danger">Удалить</button>
-</form>
-<p><a href="{{ .Base }}/accounts">Отмена</a></p>
-{{ end }}
-`
-
-const clearNotesPage = `
-{{ define "content" }}
-<p>Все записи коллекции <b>{{ .Name }}</b> будут удалены, нумерация начнётся заново.</p>
-<form class="stack" method="post" action="{{ .Base }}/notes/{{ .Name }}/clear">
-  <label>Для подтверждения введите имя коллекции
-    <input name="confirm" autocomplete="off" required>
-  </label>
-  <button type="submit" class="danger">Очистить</button>
 </form>
 <p><a href="{{ .Base }}/accounts">Отмена</a></p>
 {{ end }}
@@ -530,7 +510,6 @@ var pages = func() map[string]*template.Template {
 		"bot":            botPage,
 		"remove-bot":     removeBotPage,
 		"delete-feed":    deleteFeedPage,
-		"clear-notes":    clearNotesPage,
 	} {
 		parsed[name] = template.Must(template.Must(base.Clone()).Parse(content))
 	}

@@ -100,12 +100,10 @@ Read:
 | `telegram_bot_updates` | the messages waiting for the bot |
 | `telegram_bot_download` | save a file the bot can see |
 | `telegram_feed_create` | a cursor over a chat or a thread, from a date or a message on, up to an end if given |
-| `telegram_feed_list` | every feed, its cursor, its lease, whether it caught up |
+| `telegram_feed_list` | every feed, its cursor, its lease, whether it caught up and whether its chat has anything new |
 | `telegram_feed_read` | the next messages after a feed's cursor, under a lease; the cursor stays |
 | `telegram_feed_ack` | move a feed's cursor up to a message, ending the lease |
 | `telegram_feed_release` | end a feed's lease without moving the cursor |
-| `telegram_notes_read` | records of a notes collection after a sequence number, optionally filtered |
-| `telegram_notes_collections` | the notes collections and what they hold |
 
 Write, registered only with `--allow-write`:
 
@@ -120,7 +118,8 @@ Write, registered only with `--allow-write`:
 | `telegram_bot_send_file` | send a file as the bot |
 | `telegram_bot_send_album` | send up to ten files as one message |
 | `telegram_feed_delete` | delete a feed and its cursor |
-| `telegram_notes_append` | append records to a notes collection |
+| `telegram_feed_split` | replace a feed by date slices that can be read in parallel |
+| `telegram_feed_merge` | put slices that caught up back together into one feed |
 
 A bot can keep a digest in a channel: post it formatted, edit it in place as it grows, pin
 it. Each of these acts only in chats on the bot's write list.
@@ -264,11 +263,11 @@ comes out as noise; when more than half of the shown codes had no known text, or
 block says "text not extractable: fonts without a Unicode map (needs OCR or a PDF-capable
 reader)". The PDF itself is still embedded when it is at most 10 MB.
 
-### Feeds and notes
+### Feeds
 
-These are for agents that work in stages on a schedule: one reads a chat and writes down
-what it found, another reads only what was written down. Both are this server's own
-data, kept in the session directory; nothing of them goes to Telegram.
+Feeds are for agents that read chats on a schedule and go on next time from where they
+stopped. They are this server's own data, kept in the session directory; nothing of them
+goes to Telegram.
 
 A **feed** is a cursor over one chat, or one thread of it, read forward from a start (a
 date, or after a message):
@@ -292,7 +291,23 @@ date, or after a message):
   next read gets the same messages.
 - `telegram_feed_list(with_remaining?)` shows every feed: account, chat and `chat_title`,
   thread and `thread_title`, `end` when bounded, the cursor and its date, the lease and
-  until when, and `caught_up`. With `with_remaining: true` it also gives `remaining`; it is
+  until when, `caught_up` and `has_new`. A feed made with `start_min_id` shows that
+  message as its cursor until the first acknowledgement moves it, since the feed starts
+  after it; one made with a date has cursor 0 until then.
+
+  `caught_up` is not refreshed between reads, so it does not say that nothing came since;
+  `has_new` does. It says whether the chat, or the thread, has a message after the cursor
+  (or after the start, before the first acknowledgement), from the newest message there:
+  the top message of each dialog, asked for every chat of an account in one request
+  (`messages.getPeerDialogs`), and for a thread a history page of one message
+  (`messages.getReplies`), one request per thread. Both go through the pacing below and
+  are reused for a minute, so a list asked every minute by several runs asks Telegram about
+  once a minute. A bounded feed that caught up has nothing new, whatever comes later.
+  `has_new` is left out when it cannot be told: the account gone, the chat no longer
+  allowed, Telegram failing, or the newest message of a bounded feed's chat past its `end`
+  (the messages after the cursor may all be past it as well).
+
+  With `with_remaining: true` the list also gives `remaining`; it is
   off by default, since it costs up to three Telegram requests per feed, and a list asked
   every minute by several runs had the account wait out flood limits. `remaining` is how
   many messages are after the cursor (or from the start, before the first
@@ -319,6 +334,34 @@ in parallel. A read of it never answers a message dated at or after `end`; the r
 gets there answers `has_more: false` and `at_end: true`, so once that batch is acknowledged
 the feed is caught up, and stays so whatever is written in the chat later. A batch cut by
 `max_bytes` before the end has `has_more: true` and no `at_end`.
+
+Slices are made and put back together by two tools, both with `--allow-write`, and each
+changes the feeds file in one write: all of it or none of it.
+
+- `telegram_feed_split(feed, at)` replaces a feed by slices named `<feed>-1` to `<feed>-N`,
+  one more than the dates in `at` (a list of dates or RFC 3339 timestamps, earliest first;
+  a single string with commas is read as a list). `<feed>-1` goes on from the feed's cursor
+  (or its start) and ends before `at[0]`; each next slice starts at the date the one before
+  it ends at; the last starts at the last date and ends where the feed did, which is never
+  unless the feed was bounded. The slices carry the feed's account, chat, thread and titles.
+  Refused, and nothing changes, while the feed is under a live lease, when a slice name is
+  taken by another feed or would be longer than a name may be, and unless the dates grow
+  strictly, come after where the feed stands and before its `end`. Where the feed stands is
+  the date of its cursor, or its start date, or, for a feed made with `start_min_id` that
+  acknowledged nothing yet, the date of that message as the account reads it
+  (`messages.getMessages`); when that cannot be had the first date is not checked against
+  it.
+- `telegram_feed_merge(feeds, name?)` replaces slices by one feed that goes on from the
+  newest of their cursors: a feed with `start_min_id` and the cursor both at the last
+  message the slices acknowledged, caught up, unbounded unless every slice was bounded (then
+  it ends at the latest `end`). It is what one did by hand before: a new feed that starts
+  after the tail's cursor. The slices are deleted. Refused, and nothing changes, unless
+  there are at least two, all of the same account, chat and thread, all caught up (read to
+  their end, or to the newest message, and acknowledged: merging one that is behind would
+  skip what it did not read), and none under a live lease. `name` is by default what the
+  slices' names have in common once the `-N` of each is taken off (`forum-1`, `forum-2` make
+  `forum`), and refused when they have nothing in common; a name taken by a feed that is not
+  one of the slices is refused.
 
 A feed read names what it reads: `chat_title` from the account's dialogs, and for a forum
 topic `thread_title`, asked of Telegram once (`messages.getForumTopicsByID`) and
@@ -366,27 +409,14 @@ first and gives `next_min_id`. For a hundred messages of an ordinary forum topic
 shape is about 29 KB against 47 KB in full; without the text, which both keep whole, it is
 9 KB against 26 KB.
 
-The schemas of the tools say what their lists hold: `items` of `telegram_notes_append` and
-`files` of `telegram_bot_send_album` are arrays of objects, and `filter` is an object of
-any fields, so a client that follows a schema to the letter sends the right thing. A record
-sent as the text of a JSON object is taken as the object.
+The schemas of the tools say what their lists hold: `files` of `telegram_bot_send_album` is
+an array of objects, `at` of `telegram_feed_split` and `feeds` of `telegram_feed_merge` are
+arrays of strings, so a client that follows a schema to the letter sends the right thing.
 
-A **notes collection** is a journal of JSON records, appended to and never changed:
-
-- `telegram_notes_append(collection, items, source_feed?)`, with `--allow-write`: up to 200
-  records a call, each a JSON object of at most 8 KB. The server adds `seq`, a number that
-  only grows within the collection, `created_at`, and `source_feed` when given; a record's
-  own fields of those names are overruled. A collection holds at most 50 MB.
-- `telegram_notes_read(collection, after_seq?, limit?, filter?)` answers the records after a
-  number, in order, at most 500, with `last_seq` to pass as `after_seq` next time and
-  `has_more`. `filter` is a JSON object of top-level fields the records must equal, such
-  as `{"kind": "case"}`.
-- `telegram_notes_collections()` lists the collections with their counts, last numbers and
-  when the last record was written.
-
-The accounts page shows the feeds (cursor and its date, whether caught up, the lease) and
-the collections (counts), and can delete a feed or clear a collection after its name is
-typed.
+The accounts page shows the feeds (cursor and its date, `end` when bounded, whether caught
+up, the lease), can delete a feed after its name is typed, and merges the feeds ticked in
+the list, under the name typed or by default what their names have in common, with the same
+refusals as `telegram_feed_merge`; a refusal is shown on the page and changes nothing.
 
 ### Not asking Telegram too fast
 
@@ -395,7 +425,9 @@ fast with `FLOOD_WAIT`: wait so many seconds. Every account goes through a pacer
 kept across reconnections, that does two things:
 
 - the requests a read pages through (`messages.getHistory`, `getReplies`, `search`,
-  `getForumTopics`, `getDialogs`) are spaced out to three a second, with a burst of three,
+  `getForumTopics`, `getDialogs`), the ones a read makes on the side (`getMessages`,
+  `getForumTopicsByID`) and the one a feed list makes to tell `has_new`
+  (`getPeerDialogs`) are spaced out to three a second, with a burst of three,
   so a long read does not ask too fast in the first place. Other requests are not held;
 - a `FLOOD_WAIT_X` or `FLOOD_PREMIUM_WAIT_X` is waited out, X seconds and a little jitter,
   and the request asked again, as long as the waiting for one request stays under two
@@ -592,12 +624,30 @@ secret. Back it up as one:
   bots/<id>.json                    one per bot, with its token, 0600
   bots/<id>.chats.json              the chats found for the bot, with the time of the search, 0600
   feeds.json                        the feeds, their cursors and leases, 0600
-  notes/<collection>.jsonl          one notes collection, a JSON record per line, 0600
 ```
 
 Every page links and redirects through `--public-url`, because behind a proxy that strips
 a prefix the request alone does not say where the page is. The pages are served at the
 root of the server either way; `--public-url` only says how the browser reaches them.
+
+## Upgrading from v1
+
+v2 takes the notes out and adds to the feeds.
+
+- The notes are gone: `telegram_notes_append`, `telegram_notes_read`,
+  `telegram_notes_collections`, the `source_feed` that went with them, and the notes on the
+  accounts page. A pipeline whose runs wrote digests for each other keeps that stream
+  somewhere made for it, for example a task in a task tracker, with its documents and
+  journal.
+- The `notes/` directory in the session directory is neither read nor touched any more.
+  Take what is worth keeping out of it and delete it by hand.
+- `telegram_feed_list` answers `has_new` by default, and its `cursor_id` for a feed made
+  with `start_min_id` is that message until the first acknowledgement, instead of 0.
+- `telegram_feed_split` and `telegram_feed_merge` are new, with `--allow-write`, and the
+  accounts page merges feeds too.
+
+Nothing else changes: `feeds.json`, the access rules, the sessions and the bots are read as
+v1 left them.
 
 ## Upgrading from v0.2
 

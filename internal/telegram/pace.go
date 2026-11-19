@@ -98,11 +98,12 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 // paged says whether a request is one a read pages through, or one a read makes on the
-// side for every batch (the messages a batch quotes, a topic's title).
+// side for every batch (the messages a batch quotes, a topic's title), or one a feed list
+// makes to see whether anything is new.
 func paged(input bin.Encoder) bool {
 	switch input.(type) {
 	case *tg.MessagesGetHistoryRequest, *tg.MessagesGetRepliesRequest, *tg.MessagesSearchRequest,
-		*tg.MessagesGetForumTopicsRequest, *tg.MessagesGetDialogsRequest,
+		*tg.MessagesGetForumTopicsRequest, *tg.MessagesGetDialogsRequest, *tg.MessagesGetPeerDialogsRequest,
 		*tg.MessagesGetMessagesRequest, *tg.ChannelsGetMessagesRequest, *tg.MessagesGetForumTopicsByIDRequest:
 		return true
 	default:

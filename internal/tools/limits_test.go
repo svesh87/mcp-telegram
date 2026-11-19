@@ -12,8 +12,8 @@ import (
 	"github.com/svesh87/mcp-telegram/internal/telegram"
 )
 
-// A client that follows the schema to the letter has to be told the records are objects,
-// or it sends strings.
+// A client that follows the schema to the letter has to be told what a list holds, or it
+// sends the wrong thing.
 func TestArraysSayWhatTheyHold(t *testing.T) {
 	opts := feedOptions(t)
 	opts.AllowWrite = true
@@ -23,17 +23,15 @@ func TestArraysSayWhatTheyHold(t *testing.T) {
 	}
 	tools := srv.ListTools()
 
-	items := tools["telegram_notes_append"].Tool.InputSchema.Properties["items"].(map[string]any)
-	if schema, ok := items["items"].(map[string]any); !ok || schema["type"] != "object" {
-		t.Errorf("notes items are %v", items)
-	}
 	files := tools["telegram_bot_send_album"].Tool.InputSchema.Properties["files"].(map[string]any)
 	if schema, ok := files["items"].(map[string]any); !ok || schema["type"] != "object" {
 		t.Errorf("album files are %v", files)
 	}
-	filter := tools["telegram_notes_read"].Tool.InputSchema.Properties["filter"].(map[string]any)
-	if filter["type"] != "object" || filter["additionalProperties"] != true {
-		t.Errorf("the notes filter is %v", filter)
+	for tool, field := range map[string]string{"telegram_feed_split": "at", "telegram_feed_merge": "feeds"} {
+		list := tools[tool].Tool.InputSchema.Properties[field].(map[string]any)
+		if schema, ok := list["items"].(map[string]any); !ok || schema["type"] != "string" {
+			t.Errorf("%s of %s is %v", field, tool, list)
+		}
 	}
 }
 

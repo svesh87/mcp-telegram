@@ -2,25 +2,18 @@ package transport
 
 import (
 	"net/http"
+	"strings"
 )
 
-// The feeds and notes agents keep on this server are shown on the accounts page, so the
-// owner can see how far the scheduled readers got. The page only shows them; besides that
-// it can delete a feed or clear a collection, after asking.
+// The feeds agents keep on this server are shown on the accounts page, so the owner can
+// see how far the scheduled readers got. Besides showing them the page can delete a feed,
+// after asking, and merge slices of one chat that caught up back into one feed.
 
-// progress fills the accounts page with the feeds and collections.
+// progress fills the accounts page with the feeds.
 func (web *Web) progress(v *view) {
 	if web.Feeds != nil {
 		v.Feeds = web.Feeds.List()
 		v.ShowFeeds = true
-	}
-	if web.Notes != nil {
-		v.ShowNotes = true
-		collections, err := web.Notes.Collections()
-		if err != nil {
-			v.Warning = err.Error()
-		}
-		v.Collections = collections
 	}
 }
 
@@ -64,36 +57,24 @@ func (web *Web) deleteFeed(w http.ResponseWriter, r *http.Request) {
 	web.redirect(w, r, "/accounts?done=feed-deleted")
 }
 
-func (web *Web) confirmClearNotes(w http.ResponseWriter, r *http.Request) {
-	if web.Notes == nil {
-		http.NotFound(w, r)
-		return
-	}
-	v := web.newView(r, "Очистить коллекцию "+r.PathValue("name"))
-	v.Name = r.PathValue("name")
-	web.render(w, http.StatusOK, "clear-notes", v)
-}
-
-func (web *Web) clearNotes(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if web.Notes == nil {
+// mergeFeeds merges the feeds ticked on the accounts page into one, under the name typed
+// or, without one, what their names have in common. The store refuses what a merge would
+// lose messages by: slices that have not caught up, leased ones, ones of other chats.
+func (web *Web) mergeFeeds(w http.ResponseWriter, r *http.Request) {
+	if web.Feeds == nil {
 		http.NotFound(w, r)
 		return
 	}
 
-	v := web.newView(r, "Очистить коллекцию "+name)
-	v.Name = name
-	if r.PostFormValue("confirm") != name {
-		v.Error = "Чтобы очистить коллекцию, введите её имя."
-		web.render(w, http.StatusBadRequest, "clear-notes", v)
-		return
-	}
-	if err := web.Notes.Clear(name); err != nil {
-		v.Error = err.Error()
-		web.render(w, http.StatusNotFound, "clear-notes", v)
+	names := r.PostForm["feed"]
+	merged, err := web.Feeds.Merge(names, r.PostFormValue("name"))
+	if err != nil {
+		v := web.accountsView(r)
+		v.Error = "Фиды не объединены: " + err.Error()
+		web.render(w, http.StatusBadRequest, "accounts", v)
 		return
 	}
 
-	web.event(r, "notes cleared", "collection", name)
-	web.redirect(w, r, "/accounts?done=notes-cleared")
+	web.event(r, "feeds merged", "feeds", strings.Join(names, ","), "into", merged.Name)
+	web.redirect(w, r, "/accounts?done=feeds-merged")
 }

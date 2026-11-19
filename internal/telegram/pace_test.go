@@ -175,7 +175,7 @@ func TestPagedReadsArePaced(t *testing.T) {
 	}
 
 	for _, input := range []bin.Encoder{&tg.MessagesGetRepliesRequest{}, &tg.MessagesSearchRequest{},
-		&tg.MessagesGetForumTopicsRequest{}, &tg.MessagesGetDialogsRequest{}} {
+		&tg.MessagesGetForumTopicsRequest{}, &tg.MessagesGetDialogsRequest{}, &tg.MessagesGetPeerDialogsRequest{}} {
 		if !paged(input) {
 			t.Errorf("%T is not paced", input)
 		}

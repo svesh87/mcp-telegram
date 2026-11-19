@@ -16,6 +16,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -115,9 +116,24 @@ func (f Feed) ServedUpTo() int {
 	return f.Served[len(f.Served)-1].ID
 }
 
-// Leased says whether a holder other than the given one has a live lease.
+// Position is where the feed stands as a message: the cursor once something was
+// acknowledged, and before that the message the feed starts after, which is as good as
+// acknowledged. Zero for a feed that starts at a date and has acknowledged nothing yet.
+func (f Feed) Position() int {
+	if f.CursorID > 0 {
+		return f.CursorID
+	}
+	return f.StartMinID
+}
+
+// leasedBy says whether a holder other than the given one has a live lease.
 func (f Feed) leasedBy(holder string, now time.Time) bool {
-	return f.Holder != "" && f.Holder != holder && f.LeaseUntil != nil && now.Before(*f.LeaseUntil)
+	return f.Holder != "" && f.Holder != holder && f.leased(now)
+}
+
+// leased says whether anyone has a live lease.
+func (f Feed) leased(now time.Time) bool {
+	return f.Holder != "" && f.LeaseUntil != nil && now.Before(*f.LeaseUntil)
 }
 
 // Store holds the feeds and writes every change to the file before it takes effect.
@@ -406,6 +422,272 @@ func (s *Store) Delete(name string) error {
 		return err
 	}
 	return nil
+}
+
+// replace takes some feeds out and puts others in, in one write of the file: either all of
+// it happens or, when the write fails, none of it. Called with the lock held.
+func (s *Store) replace(out []string, in []*Feed) error {
+	removed := map[string]*Feed{}
+	for _, name := range out {
+		removed[name] = s.feeds[name]
+		delete(s.feeds, name)
+	}
+	for _, feed := range in {
+		s.feeds[feed.Name] = feed
+	}
+	if err := s.save(); err != nil {
+		for _, feed := range in {
+			delete(s.feeds, feed.Name)
+		}
+		for name, feed := range removed {
+			s.feeds[name] = feed
+		}
+		return err
+	}
+	return nil
+}
+
+// SliceName names the n-th slice, counted from one, of a feed that is split.
+func SliceName(name string, n int) string {
+	return fmt.Sprintf("%s-%d", name, n)
+}
+
+// Split replaces a feed by slices that end at the given moments: the first goes on from
+// the feed's cursor (or its start) up to at[0], each next one starts where the one before
+// it ends, and the last starts at the last moment and ends where the feed did, which for
+// most feeds is never. The slices are named <feed>-1 to <feed>-N, and each can then be read
+// by its own run.
+//
+// The moments have to grow strictly and be after where the feed stands, as far as that is
+// known: the cursor's date, the start date, or from, the date of the message the feed
+// starts after when the caller could find it. A feed under a live lease is refused, since
+// its holder would acknowledge into a feed that is gone, and so is a slice name already
+// taken by another feed.
+func (s *Store) Split(name string, at []time.Time, from *time.Time) ([]Feed, error) {
+	if len(at) == 0 {
+		return nil, errors.New("a split needs at least one date to cut at")
+	}
+	for i := 1; i < len(at); i++ {
+		if !at[i].After(at[i-1]) {
+			return nil, fmt.Errorf("the dates to cut at have to grow: %s is not after %s",
+				at[i].Format(time.RFC3339), at[i-1].Format(time.RFC3339))
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	feed, ok := s.feeds[name]
+	if !ok {
+		return nil, fmt.Errorf("there is no feed %q: telegram_feed_list lists them", name)
+	}
+	now := s.now().UTC()
+	if feed.leased(now) {
+		return nil, fmt.Errorf("feed %s is leased by %s until %s: split it once the lease is acknowledged, released "+
+			"or over", name, feed.Holder, feed.LeaseUntil.Format(time.RFC3339))
+	}
+
+	position := from
+	switch {
+	case feed.CursorID > 0 && feed.CursorDate != nil:
+		position = feed.CursorDate
+	case feed.CursorID == 0 && feed.StartDate != nil:
+		position = feed.StartDate
+	}
+	if position != nil && !at[0].After(*position) {
+		return nil, fmt.Errorf("the first date to cut at, %s, is not after where feed %s stands (%s)",
+			at[0].Format(time.RFC3339), name, position.Format(time.RFC3339))
+	}
+	if feed.End != nil && !at[len(at)-1].Before(*feed.End) {
+		return nil, fmt.Errorf("the last date to cut at, %s, is not before the end of feed %s (%s)",
+			at[len(at)-1].Format(time.RFC3339), name, feed.End.Format(time.RFC3339))
+	}
+
+	names := make([]string, 0, len(at)+1)
+	for n := 1; n <= len(at)+1; n++ {
+		slice := SliceName(name, n)
+		if err := ValidName(slice); err != nil {
+			return nil, fmt.Errorf("feed %s cannot be split in %d: %w", name, len(at)+1, err)
+		}
+		if _, taken := s.feeds[slice]; taken {
+			return nil, fmt.Errorf("feed %q already exists: delete it or merge it first, since the slices of %s "+
+				"are named %s to %s", slice, name, SliceName(name, 1), SliceName(name, len(at)+1))
+		}
+		names = append(names, slice)
+	}
+
+	moment := func(at time.Time) *time.Time { return &at }
+	slices := make([]*Feed, 0, len(names))
+	for i, slice := range names {
+		spec := Spec{Name: slice, Account: feed.Account, ChatID: feed.ChatID, ThreadID: feed.ThreadID}
+		piece := &Feed{CreatedAt: now, ChatTitle: feed.ChatTitle, ThreadTitle: feed.ThreadTitle}
+		if i == 0 {
+			// The first slice goes on from where the feed stands.
+			spec.StartMinID = feed.StartMinID
+			if feed.StartDate != nil {
+				spec.StartDate = moment(*feed.StartDate)
+			}
+			piece.CursorID = feed.CursorID
+			if feed.CursorDate != nil {
+				piece.CursorDate = moment(*feed.CursorDate)
+			}
+		} else {
+			spec.StartDate = moment(at[i-1])
+		}
+		switch {
+		case i < len(at):
+			spec.End = moment(at[i])
+		case feed.End != nil:
+			spec.End = moment(*feed.End)
+		}
+		piece.Spec = spec
+		slices = append(slices, piece)
+	}
+
+	if err := s.replace([]string{name}, slices); err != nil {
+		return nil, err
+	}
+	out := make([]Feed, 0, len(slices))
+	for _, slice := range slices {
+		out = append(out, *slice)
+	}
+	return out, nil
+}
+
+// sliceSuffix is the -N a slice name ends with.
+var sliceSuffix = regexp.MustCompile(`-[0-9]+$`)
+
+// MergedName is the name slices merge into when none is given: what their names have in
+// common once the -N of each is taken off, without a dash at the end. Empty when they have
+// nothing in common.
+func MergedName(names []string) string {
+	common := ""
+	for i, name := range names {
+		base := sliceSuffix.ReplaceAllString(name, "")
+		if i == 0 {
+			common = base
+			continue
+		}
+		n := 0
+		for n < len(common) && n < len(base) && common[n] == base[n] {
+			n++
+		}
+		common = common[:n]
+	}
+	return strings.TrimRight(common, "-")
+}
+
+// Merge replaces slices of one chat, or of one thread of it, by a single feed that goes on
+// from the newest of their cursors: what a person did by hand, a new feed that starts after
+// the last message the slices acknowledged. The slices have to be of the same account,
+// chat and thread, all caught up (read to their end, or to the newest message), and none
+// under a live lease. The merged feed is called name, or by default what the slices' names
+// have in common (forum-1 and forum-2 make forum); a name taken by a feed that is not one of
+// the slices is refused. The merged feed ends where the last slice ended, which for slices
+// made by Split is never.
+func (s *Store) Merge(names []string, name string) (Feed, error) {
+	var list []string
+	seen := map[string]bool{}
+	for _, slice := range names {
+		if slice = strings.TrimSpace(slice); slice != "" && !seen[slice] {
+			seen[slice] = true
+			list = append(list, slice)
+		}
+	}
+	if len(list) < 2 {
+		return Feed{}, errors.New("a merge takes at least two feeds")
+	}
+	if name = strings.TrimSpace(name); name == "" {
+		if name = MergedName(list); name == "" {
+			return Feed{}, fmt.Errorf("the names %s have nothing in common: give the merged feed a name",
+				strings.Join(list, ", "))
+		}
+	}
+	if err := ValidName(name); err != nil {
+		return Feed{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, taken := s.feeds[name]; taken && !seen[name] {
+		return Feed{}, fmt.Errorf("feed %q already exists: pick another name for the merged feed", name)
+	}
+
+	now := s.now().UTC()
+	var first *Feed
+	for _, slice := range list {
+		feed, ok := s.feeds[slice]
+		if !ok {
+			return Feed{}, fmt.Errorf("there is no feed %q: telegram_feed_list lists them", slice)
+		}
+		if first == nil {
+			first = feed
+		} else if feed.Account != first.Account || feed.ChatID != first.ChatID || feed.ThreadID != first.ThreadID {
+			return Feed{}, fmt.Errorf("feeds %s and %s read different accounts, chats or threads: only slices of one "+
+				"chat or thread merge", first.Name, feed.Name)
+		}
+		if feed.leased(now) {
+			return Feed{}, fmt.Errorf("feed %s is leased by %s until %s: merge once the lease is acknowledged, "+
+				"released or over", slice, feed.Holder, feed.LeaseUntil.Format(time.RFC3339))
+		}
+		if !feed.CaughtUp {
+			return Feed{}, fmt.Errorf("feed %s has not caught up: read it to its end and acknowledge what was read "+
+				"before merging, or its unread messages would be skipped", slice)
+		}
+	}
+
+	merged := &Feed{
+		Spec:      Spec{Name: name, Account: first.Account, ChatID: first.ChatID, ThreadID: first.ThreadID},
+		CreatedAt: now,
+		CaughtUp:  true,
+	}
+	var (
+		tail     *Feed
+		bounded  = true
+		earliest *time.Time
+	)
+	for _, slice := range list {
+		feed := s.feeds[slice]
+		if tail == nil || feed.Position() > tail.Position() {
+			tail = feed
+		}
+		if feed.End == nil {
+			bounded = false
+		} else if merged.End == nil || feed.End.After(*merged.End) {
+			end := *feed.End
+			merged.End = &end
+		}
+		if feed.StartDate != nil && (earliest == nil || feed.StartDate.Before(*earliest)) {
+			start := *feed.StartDate
+			earliest = &start
+		}
+		if merged.ChatTitle == "" {
+			merged.ChatTitle = feed.ChatTitle
+		}
+		if merged.ThreadTitle == "" {
+			merged.ThreadTitle = feed.ThreadTitle
+		}
+	}
+	if !bounded {
+		merged.End = nil
+	}
+	if position := tail.Position(); position > 0 {
+		merged.StartMinID, merged.CursorID = position, position
+		if tail.CursorID == position && tail.CursorDate != nil {
+			date := *tail.CursorDate
+			merged.CursorDate = &date
+		}
+	} else {
+		// No slice ever had a message: all of them are caught up from their starts, so the
+		// earliest start loses nothing.
+		merged.StartDate = earliest
+	}
+
+	if err := s.replace(list, []*Feed{merged}); err != nil {
+		return Feed{}, err
+	}
+	return *merged, nil
 }
 
 // Rename moves the feeds of an account that moved to another key.

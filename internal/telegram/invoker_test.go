@@ -51,6 +51,12 @@ type fakeInvoker struct {
 
 	historyOffsets []int
 	calls          []string
+
+	// peerDialogs and peerMessages answer messages.getPeerDialogs; peersAsked is how many
+	// peers the last one asked about.
+	peerDialogs  []tg.DialogClass
+	peerMessages []tg.MessageClass
+	peersAsked   int
 }
 
 func (f *fakeInvoker) Invoke(_ context.Context, input bin.Encoder, output bin.Decoder) error {
@@ -118,6 +124,17 @@ func (f *fakeInvoker) Invoke(_ context.Context, input bin.Encoder, output bin.De
 		}
 		box.Dialogs = &tg.MessagesDialogs{Dialogs: f.dialogs, Users: f.users, Chats: f.chats}
 
+		return nil
+
+	case *tg.MessagesGetPeerDialogsRequest:
+		f.calls = append(f.calls, "getPeerDialogs")
+		f.peersAsked = len(request.Peers)
+
+		box, ok := output.(*tg.MessagesPeerDialogs)
+		if !ok {
+			f.t.Fatalf("getPeerDialogs wants %T", output)
+		}
+		*box = tg.MessagesPeerDialogs{Dialogs: f.peerDialogs, Messages: f.peerMessages, Chats: f.chats, Users: f.users}
 		return nil
 
 	case *tg.MessagesSendMessageRequest:

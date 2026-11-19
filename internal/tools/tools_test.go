@@ -61,6 +61,33 @@ type fakeUser struct {
 	count        int
 	countErr     error
 	counted      []telegram.CountRange
+
+	// latest answers LatestOf and threadLatest ThreadLatest; latestAsked and threadsAsked
+	// are what was asked.
+	latest       map[int64]telegram.Latest
+	latestErr    error
+	latestAsked  [][]int64
+	threadLatest telegram.Latest
+	threadsAsked []int
+}
+
+func (f *fakeUser) LatestOf(_ context.Context, chatIDs []int64) (map[int64]telegram.Latest, error) {
+	f.latestAsked = append(f.latestAsked, chatIDs)
+	if f.latestErr != nil {
+		return nil, f.latestErr
+	}
+	found := map[int64]telegram.Latest{}
+	for _, id := range chatIDs {
+		if latest, ok := f.latest[id]; ok {
+			found[id] = latest
+		}
+	}
+	return found, nil
+}
+
+func (f *fakeUser) ThreadLatest(_ context.Context, _ int64, threadID int) (telegram.Latest, error) {
+	f.threadsAsked = append(f.threadsAsked, threadID)
+	return f.threadLatest, f.latestErr
 }
 
 func (f *fakeUser) Account() telegram.Account { return f.state }

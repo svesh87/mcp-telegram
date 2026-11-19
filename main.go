@@ -26,7 +26,6 @@ import (
 	"github.com/svesh87/mcp-telegram/internal/cfaccess"
 	"github.com/svesh87/mcp-telegram/internal/config"
 	"github.com/svesh87/mcp-telegram/internal/feeds"
-	"github.com/svesh87/mcp-telegram/internal/notes"
 	"github.com/svesh87/mcp-telegram/internal/telegram"
 	"github.com/svesh87/mcp-telegram/internal/tools"
 	"github.com/svesh87/mcp-telegram/internal/transport"
@@ -153,12 +152,9 @@ func setup(ctx context.Context, cfg *config.Config, log *slog.Logger) (*server.M
 		return nil, nil, err
 	}
 
-	// The cursors and journals agents keep here live next to the rules.
+	// The cursors agents keep here live next to the rules. A notes/ directory left by v1 is
+	// neither read nor touched: it is the owner's to delete.
 	feedStore, err := feeds.Open(filepath.Join(cfg.SessionDir, feeds.FileName))
-	if err != nil {
-		return nil, nil, err
-	}
-	journal, err := notes.Open(filepath.Join(cfg.SessionDir, notes.Dir))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -218,7 +214,6 @@ func setup(ctx context.Context, cfg *config.Config, log *slog.Logger) (*server.M
 		DownloadDir: cfg.DownloadDir,
 		ManageURL:   cfg.PublicURL + "/accounts",
 		Feeds:       feedStore,
-		Notes:       journal,
 	}); err != nil {
 		return nil, nil, err
 	}
@@ -229,7 +224,6 @@ func setup(ctx context.Context, cfg *config.Config, log *slog.Logger) (*server.M
 		Bots:      transport.BotsOf(bots),
 		Rules:     rules,
 		Feeds:     feedStore,
-		Notes:     journal,
 		Verifier:  verifier,
 		Log:       log,
 	}
