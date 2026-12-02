@@ -17,8 +17,11 @@ import (
 type fakeInvoker struct {
 	t *testing.T
 
-	// pages are handed out one per messages.getHistory call.
-	pages [][]tg.MessageClass
+	// pages are handed out one per messages.getHistory call; served counts the messages
+	// already handed out, for the total every page reports.
+	pages  [][]tg.MessageClass
+	served int
+
 	users []tg.UserClass
 	chats []tg.ChatClass
 
@@ -72,12 +75,8 @@ func (f *fakeInvoker) Invoke(_ context.Context, input bin.Encoder, output bin.De
 			return f.answerPosition(output, request.OffsetID, request.OffsetDate)
 		}
 
-		var page []tg.MessageClass
-		if len(f.pages) > 0 {
-			page, f.pages = f.pages[0], f.pages[1:]
-		}
-
-		return f.answerMessages(output, page)
+		page, total := f.nextPage()
+		return f.answerPage(output, page, total)
 
 	case *tg.MessagesSearchRequest:
 		f.calls = append(f.calls, "search")
@@ -91,11 +90,8 @@ func (f *fakeInvoker) Invoke(_ context.Context, input bin.Encoder, output bin.De
 			return f.answerPosition(output, request.OffsetID, request.OffsetDate)
 		}
 
-		var page []tg.MessageClass
-		if len(f.pages) > 0 {
-			page, f.pages = f.pages[0], f.pages[1:]
-		}
-		return f.answerMessages(output, page)
+		page, total := f.nextPage()
+		return f.answerPage(output, page, total)
 
 	case *tg.MessagesGetForumTopicsRequest:
 		f.calls = append(f.calls, "getForumTopics")
@@ -209,14 +205,37 @@ func (f *fakeInvoker) Invoke(_ context.Context, input bin.Encoder, output bin.De
 	}
 }
 
+// nextPage hands out the next page of the history with the size of the whole history.
+// Telegram reports that total with every page, and gotd's iterator reads on until it has
+// received that many messages or gets an empty page: a page shorter than asked for no
+// longer ends a read.
+func (f *fakeInvoker) nextPage() ([]tg.MessageClass, int) {
+	var page []tg.MessageClass
+	if len(f.pages) > 0 {
+		page, f.pages = f.pages[0], f.pages[1:]
+	}
+
+	f.served += len(page)
+	total := f.served
+	for _, rest := range f.pages {
+		total += len(rest)
+	}
+	return page, total
+}
+
 func (f *fakeInvoker) answerMessages(output bin.Decoder, messages []tg.MessageClass) error {
+	return f.answerPage(output, messages, len(messages))
+}
+
+// answerPage answers with messages out of a history of total messages.
+func (f *fakeInvoker) answerPage(output bin.Decoder, messages []tg.MessageClass, total int) error {
 	box, ok := output.(*tg.MessagesMessagesBox)
 	if !ok {
 		f.t.Fatalf("a message request wants %T", output)
 	}
 
 	box.Messages = &tg.MessagesMessagesSlice{
-		Count:    len(messages),
+		Count:    total,
 		Messages: messages,
 		Users:    f.users,
 		Chats:    f.chats,
@@ -258,8 +277,8 @@ func chatMessage(id int, at time.Time, text string) tg.MessageClass {
 }
 
 // The case this server was written for: a whole chat, read in order, across more than one
-// page. Telegram signals the end of a history by answering with less than a full page, so
-// the first page here is a full one.
+// page. The read goes on until every message Telegram counts in the history has come, so
+// the first page here is a full one and the second holds what is left.
 func TestHistoryWalksEveryPage(t *testing.T) {
 	january := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 

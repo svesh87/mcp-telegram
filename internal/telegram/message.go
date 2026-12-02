@@ -41,6 +41,23 @@ type Message struct {
 	// Link opens the message in a Telegram client, for chats that have links: public ones
 	// by username, private supergroups and channels by number. Others have none.
 	Link string `json:"link,omitempty"`
+	// NotReadReason says what of the message this server could not hand over, and why: a message
+	// with nothing readable in it (its constructor and the fields Telegram filled), rich
+	// message blocks left out of the text, a rich message that came only in part. Empty
+	// when everything was read. A message with no text and no explanation reads as a bug.
+	NotReadReason string `json:"not_read_reason,omitempty"`
+
+	// partial marks a rich message Telegram sent only a part of, for the read to fetch the
+	// rest.
+	partial bool
+}
+
+// note adds an explanation to NotReadReason.
+func (m *Message) note(text string) {
+	if m.NotReadReason != "" {
+		m.NotReadReason += "; "
+	}
+	m.NotReadReason += text
 }
 
 // threadOf reads the thread a message belongs to off its reply header. In a forum, a
@@ -260,7 +277,11 @@ func ConvertMessages(raw []tg.MessageClass, chatID int64, entities *Entities) []
 }
 
 // ConvertMessage maps one message. The second result is false for messages with no
-// content at all.
+// content at all: deleted ones, and kinds this server has no name for.
+//
+// A rich message keeps its content in blocks instead of the plain string, and the blocks are
+// flattened into Text here (rich.go). A message that still has nothing to show says why in
+// NotReadReason rather than coming back as an identifier and a date.
 func ConvertMessage(raw tg.MessageClass, chatID int64, entities *Entities) (Message, bool) {
 	switch m := raw.(type) {
 	case *tg.Message:
@@ -302,6 +323,13 @@ func ConvertMessage(raw tg.MessageClass, chatID int64, entities *Entities) (Mess
 
 		message.Links = LinksOf(m.Message, m.Entities)
 
+		if rich, ok := richOf(m); ok {
+			message.addRich(rich)
+		}
+		if message.Text == "" && len(message.Attachments) == 0 {
+			message.note(nothingReadable(m))
+		}
+
 		return message, true
 
 	case *tg.MessageService:
@@ -340,38 +368,10 @@ func ConvertMessage(raw tg.MessageClass, chatID int64, entities *Entities) (Mess
 func ConvertMedia(media tg.MessageMediaClass) (Attachment, bool) {
 	switch m := media.(type) {
 	case *tg.MessageMediaPhoto:
-		attachment := Attachment{Kind: KindPhoto, MimeType: "image/jpeg"}
-		if photo, ok := m.Photo.(*tg.Photo); ok {
-			attachment.FileID = fmt.Sprint(photo.ID)
-			attachment.Width, attachment.Height, attachment.Size = largestPhotoDimensions(photo.Sizes)
-		}
-		return attachment, true
+		return photoAttachment(m.Photo), true
 
 	case *tg.MessageMediaDocument:
-		attachment := Attachment{Kind: KindDocument}
-
-		doc, ok := m.Document.(*tg.Document)
-		if !ok {
-			return attachment, true
-		}
-
-		attachment.FileID = fmt.Sprint(doc.ID)
-		attachment.MimeType = doc.MimeType
-		attachment.Size = doc.Size
-		attachment.Kind = documentKind(doc)
-		attachment.FileName = documentFileName(doc)
-		for _, attribute := range doc.Attributes {
-			switch a := attribute.(type) {
-			case *tg.DocumentAttributeImageSize:
-				attachment.Width, attachment.Height = a.W, a.H
-			case *tg.DocumentAttributeVideo:
-				attachment.Width, attachment.Height, attachment.Duration = a.W, a.H, a.Duration
-			case *tg.DocumentAttributeAudio:
-				attachment.Duration = float64(a.Duration)
-			}
-		}
-
-		return attachment, true
+		return documentAttachment(m.Document), true
 
 	case *tg.MessageMediaWebPage:
 		return Attachment{Kind: KindWebPage}, true
@@ -388,6 +388,45 @@ func ConvertMedia(media tg.MessageMediaClass) (Attachment, bool) {
 		// are named by what they are rather than lumped together as "other".
 		return Attachment{Kind: mediaName(media)}, true
 	}
+}
+
+// photoAttachment describes a photo. One Telegram no longer has keeps its kind and nothing
+// else.
+func photoAttachment(raw tg.PhotoClass) Attachment {
+	attachment := Attachment{Kind: KindPhoto, MimeType: "image/jpeg"}
+	if photo, ok := raw.(*tg.Photo); ok {
+		attachment.FileID = fmt.Sprint(photo.ID)
+		attachment.Width, attachment.Height, attachment.Size = largestPhotoDimensions(photo.Sizes)
+	}
+	return attachment
+}
+
+// documentAttachment describes a document: a file, a video, a voice message, a sticker.
+func documentAttachment(raw tg.DocumentClass) Attachment {
+	attachment := Attachment{Kind: KindDocument}
+
+	doc, ok := raw.(*tg.Document)
+	if !ok {
+		return attachment
+	}
+
+	attachment.FileID = fmt.Sprint(doc.ID)
+	attachment.MimeType = doc.MimeType
+	attachment.Size = doc.Size
+	attachment.Kind = documentKind(doc)
+	attachment.FileName = documentFileName(doc)
+	for _, attribute := range doc.Attributes {
+		switch a := attribute.(type) {
+		case *tg.DocumentAttributeImageSize:
+			attachment.Width, attachment.Height = a.W, a.H
+		case *tg.DocumentAttributeVideo:
+			attachment.Width, attachment.Height, attachment.Duration = a.W, a.H, a.Duration
+		case *tg.DocumentAttributeAudio:
+			attachment.Duration = float64(a.Duration)
+		}
+	}
+
+	return attachment
 }
 
 // mediaName turns a media type into a kind: "messageMediaPaidMedia" becomes "paid_media".

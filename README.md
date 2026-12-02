@@ -94,6 +94,7 @@ Read:
 | `telegram_user_search` | text search inside one chat, or one thread of it |
 | `telegram_user_topics` | the topics of a forum, with their ids, titles and latest messages |
 | `telegram_user_media` | the attachment of a message as content: an image, a text, a PDF |
+| `telegram_user_raw` | one message as Telegram sent it, for diagnosis: the decoded structure as JSON, nothing interpreted |
 | `telegram_user_download` | save a file attached to a message |
 | `telegram_bot_info` | the bot itself, which also proves its token works |
 | `telegram_bot_chat_info` | one chat as the bot sees it |
@@ -181,6 +182,78 @@ post whose comments it is part of. That is how topics are told apart in a plain 
 read. And it carries a `link` that opens it in a Telegram client, when its chat has links:
 `https://t.me/<username>/<id>` for a public group or channel, `https://t.me/c/<number>/<id>`
 for a private one, with `?thread=<thread_id>` for a message in a topic.
+
+### Rich messages and what could not be read
+
+A rich message keeps its content as a tree of blocks (headings, lists, tables, quotes, the
+way an Instant View page is built) in the message's `rich_message` field, and its plain
+text string is empty. An account's reads and a bot's both flatten the blocks into the
+ordinary `text`, by the same code, so a caller reads such a message like any other:
+
+| Block | In the text |
+|---|---|
+| a paragraph, a title, a heading of any level, a footer | a line of its own |
+| an ordered list | lines `1. …`, numbered as the message says (its start, an item's own label or value) |
+| an unordered list | lines `- …`; a checklist item is `- [ ] …` or `- [x] …` |
+| a table | its title, then one line a row, the cells joined by ` \| ` |
+| a quote | lines behind `> `, and who said it under `— ` |
+| code, a formula | as it is |
+| a photo, a video, a file | its caption; the file itself is in `attachments` |
+| a row of buttons | `[label] [label]` |
+
+Top-level blocks are set apart by an empty line; what is nested in a list item is indented
+under it. Formatting is dropped as it is for an ordinary message, and the address behind
+linked words or a button goes to `links`. The photos and files a rich message carries are
+listed in `attachments` with their kind, name and size; `telegram_user_media` and
+`telegram_user_download` do not fetch them yet, since both read the message's own
+attachment only. Where a message has both the plain string and blocks, the string is the
+text.
+
+Telegram may send only the start of a long rich message with a history page. The rest is
+read within the same call (`messages.getRichMessage`, one message a request, paced like
+the pages), for a history read in either direction and for a search. If that fails, the
+part that came is the text and `not_read_reason` says the message is not whole and why; once
+Telegram asks to wait, the remaining partial messages of that read are left as parts
+rather than asked for.
+
+A message comes back with `not_read_reason` (`nr` in the compact shape) whenever something
+of it was not handed over, so that an empty message is never just an identifier and a date:
+
+- `nothing readable in this message: constructor message, fields set: from_id, restriction_reason`
+  for a message with no text, no attachment and no rich content: the constructor Telegram
+  sent and the optional fields it filled. From a bot it reads
+  `nothing readable in this message: fields set: from, location`: the fields of the Bot
+  API's message, which is how a location, a poll or people joining show up, since a bot's
+  reads name only text and files;
+- `rich message content left out of the text: pageBlockMap, pageBlockUnsupported (2)` for
+  blocks this server has no plain form for (maps, embedded pages and posts, related
+  articles, channel cards, anything Telegram marks unsupported or adds later);
+- `only a part of this rich message came with the read, and reading the rest failed: …`.
+
+`telegram_user_raw(account, chat_id, message_id)` shows such a message as Telegram sent
+it: the structure the MTProto library decoded, as JSON, with every constructor named under
+`@type` and the fields under the library's names. Empty fields are left out and binary
+ones (photo previews, file references) come as their length, `{"bytes": 29}`. It is held
+to the same reading rules as the history, takes a link to the message in `chat_id`, and
+caps its answer with `max_bytes` (1024 to 40960, the default): a message that does not fit
+comes as the start of its JSON in `message_start`, with `"truncated": true` and the full
+size in `bytes`. It does not read the rest of a partial rich message: it shows what a
+history page carries.
+
+A bot's reads (`telegram_bot_updates`) get the same text. The Bot API sends a rich message
+as JSON in a `rich_message` field of its own, with other names for the same blocks; they
+are turned into the blocks above and flattened by the same code. Three things differ,
+because the form does:
+
+- the files sit inside the blocks (`photo`, `document`, `video`, `audio`, `animation`,
+  `voice_note`) and are listed in `attachments` from there, with the `file_id`
+  `telegram_bot_download` takes;
+- a list does not say whether it is numbered: it is when any item carries a label, a value
+  or a kind of numbering, and the label is then what stands before the item (`1.`, `a.`,
+  `•`); otherwise the items are `- …`;
+- there is no partial rich message and nothing to read the rest of. A block or a text of a
+  type this server does not know is named in `not_read_reason` as `block "…"` or
+  `text "…"`.
 
 ### Topics and threads
 
@@ -388,8 +461,9 @@ only its start, so a batch has to be small enough to be read whole:
 `i` is the message id, `d` its date in UTC to the minute, `a` the author's name (at most 24
 characters), `t` the text, `r` what it answers, `rq` the start of that message (150
 characters) when it is not in the same answer, `th` its thread when that differs from the
-one read, `att` its attachments in a few words, `u` the addresses hidden behind words, and a
-service message is `{i, d, s}`. Author ids, usernames, edit dates and per-message links are
+one read, `att` its attachments in a few words, `u` the addresses hidden behind words, `nr`
+the reason something of the message was not read (`not_read_reason` in the full shape), and
+a service message is `{i, d, s}`. Author ids, usernames, edit dates and per-message links are
 left out; a link is `link_base` + `i`, with `?thread=` + `link_thread` when there is one.
 
 `rq` is what makes an answer readable when its question came in an earlier batch. The
@@ -426,7 +500,7 @@ kept across reconnections, that does two things:
 
 - the requests a read pages through (`messages.getHistory`, `getReplies`, `search`,
   `getForumTopics`, `getDialogs`), the ones a read makes on the side (`getMessages`,
-  `getForumTopicsByID`) and the one a feed list makes to tell `has_new`
+  `getForumTopicsByID`, `getRichMessage`) and the one a feed list makes to tell `has_new`
   (`getPeerDialogs`) are spaced out to three a second, with a burst of three,
   so a long read does not ask too fast in the first place. Other requests are not held;
 - a `FLOOD_WAIT_X` or `FLOOD_PREMIUM_WAIT_X` is waited out, X seconds and a little jitter,
@@ -722,7 +796,7 @@ docker run --rm \
 
 ## Building and gates
 
-Go 1.25. No build tags, no code generation.
+Go 1.26. No build tags, no code generation.
 
 ```sh
 gofmt -l .

@@ -36,7 +36,9 @@ func (r *registry) registerBot(srv *server.MCPServer) {
 			"Messages from chats the bot may not read are dropped and only counted. "+
 			"Passing an offset acknowledges every update before it, and Telegram then forgets them, "+
 			"so pass one only when the previous batch has been dealt with. A bot with a webhook "+
-			"belongs to another program and is refused."),
+			"belongs to another program and is refused. A rich message (headings, lists, tables) comes "+
+			"as plain text, its blocks one under another, and a message with nothing readable in it, or "+
+			"not read whole, says why in \"not_read_reason\"."),
 		mcp.WithString("bot", mcp.Required(), mcp.Description(botHelp)),
 		mcp.WithNumber("offset", mcp.Description("Acknowledge updates before this identifier and read from it on.")),
 		mcp.WithNumber("limit", mcp.Description("Cap the number of updates.")),

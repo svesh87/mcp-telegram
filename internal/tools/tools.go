@@ -41,6 +41,7 @@ type Account interface {
 	ThreadLatest(ctx context.Context, chatID int64, threadID int) (telegram.Latest, error)
 	Topics(ctx context.Context, chatID int64) ([]telegram.Topic, error)
 	Media(ctx context.Context, chatID int64, messageID int) (telegram.MediaContent, error)
+	Raw(ctx context.Context, chatID int64, messageID int) (any, error)
 	MessagesByID(ctx context.Context, chatID int64, ids []int) ([]telegram.Message, error)
 	TopicTitle(ctx context.Context, chatID int64, topicID int) (string, error)
 	ResolveChat(ctx context.Context, ref telegram.ChatRef) (telegram.Chat, error)
@@ -122,6 +123,7 @@ func Register(srv *server.MCPServer, opts Options) error {
 	srv.AddTool(accessListsTool(), r.accessLists)
 	r.registerUser(srv)
 	r.registerMedia(srv)
+	r.registerRaw(srv)
 	r.registerBot(srv)
 	if opts.Feeds != nil {
 		r.registerFeeds(srv)

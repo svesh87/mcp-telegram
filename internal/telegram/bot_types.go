@@ -98,11 +98,17 @@ type botMessage struct {
 	Voice     *botFile  `json:"voice"`
 	Animation *botFile  `json:"animation"`
 	Sticker   *botFile  `json:"sticker"`
+
+	// RichMessage is the content of a rich message, which has no text of its own.
+	RichMessage *botRichMessage `json:"rich_message"`
+
+	// fields are the names of the fields Telegram sent, beyond the ones every message has.
+	fields []string
 }
 
 // convert maps a Bot API message into the shape an account returns, so a caller
 // reading one chat as the bot and another as the account gets the same fields in the
-// same places.
+// same places, a rich message's text and not_read_reason included.
 func (m *botMessage) convert() Message {
 	message := Message{
 		ID:     m.MessageID,
@@ -133,6 +139,15 @@ func (m *botMessage) convert() Message {
 	}
 
 	message.Attachments = m.attachments()
+
+	// A rich message is flattened into the text like an account's (bot_rich.go), and a
+	// message that still has nothing to show says what it was made of.
+	if m.RichMessage != nil {
+		message.addBotRich(m.RichMessage)
+	}
+	if message.Text == "" && len(message.Attachments) == 0 {
+		message.note(m.nothingReadable())
+	}
 
 	return message
 }

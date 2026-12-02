@@ -50,6 +50,8 @@ type fakeUser struct {
 	more         bool
 	media        telegram.MediaContent
 	mediaOf      int
+	raw          any
+	rawOf        int
 	earlier      []telegram.Message
 	earlierErr   error
 	lookedUp     [][]int
@@ -122,6 +124,11 @@ func (f *fakeUser) Count(_ context.Context, _ int64, part telegram.CountRange) (
 func (f *fakeUser) Media(_ context.Context, _ int64, messageID int) (telegram.MediaContent, error) {
 	f.mediaOf = messageID
 	return f.media, f.err
+}
+
+func (f *fakeUser) Raw(_ context.Context, _ int64, messageID int) (any, error) {
+	f.rawOf = messageID
+	return f.raw, f.err
 }
 
 // MessagesByID answers from the earlier messages the test put there.

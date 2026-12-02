@@ -40,7 +40,10 @@ func (r *registry) registerUser(srv *server.MCPServer) {
 			"with only a limit, the LATEST limit messages; without a limit, everything (down to since or "+
 			"min_id if given), paginating for as long as it takes. Every message carries its identifier, "+
 			"date, author, text, the names of its attachments, its thread_id when it is in a forum topic "+
-			"or a comment thread, and a link when the chat has links."),
+			"or a comment thread, and a link when the chat has links. A rich message (headings, lists, "+
+			"tables) comes as plain text, its blocks one under another. A message that could not be read "+
+			"whole says what is missing and why in \"not_read_reason\"; telegram_user_raw shows such a message as "+
+			"Telegram sent it."),
 		mcp.WithString("account", mcp.Required(), mcp.Description(accountHelp)),
 		mcp.WithString("chat_id", mcp.Required(), mcp.Description(userChatHelp)),
 		mcp.WithNumber("thread_id", mcp.Description(threadHelp)),

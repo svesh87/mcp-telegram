@@ -637,7 +637,11 @@ func (u *UserClient) Read(ctx context.Context, chatID int64, opts HistoryOptions
 	if err != nil {
 		return HistoryPage{}, err
 	}
-	return u.readForward(ctx, peer, chatID, opts)
+	page, err := u.readForward(ctx, peer, chatID, opts)
+	if err == nil {
+		u.completeRich(ctx, peer, page.Messages)
+	}
+	return page, err
 }
 
 // History reads a chat, or one thread of it, back from the newest message, and hands the
@@ -708,7 +712,9 @@ func (u *UserClient) History(ctx context.Context, chatID int64, opts HistoryOpti
 		return nil, fmt.Errorf("reading chat %d: %w", chatID, err)
 	}
 
-	return collected.result(), nil
+	read := collected.result()
+	u.completeRich(ctx, peer, read)
+	return read, nil
 }
 
 // history collects a chat as it arrives and decides when to stop.
@@ -811,6 +817,7 @@ func (u *UserClient) Search(ctx context.Context, chatID int64, text string, limi
 		u.markOutgoing(&messages[i])
 		u.link(&messages[i])
 	}
+	u.completeRich(ctx, peer, messages)
 
 	return messages, nil
 }

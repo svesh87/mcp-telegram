@@ -14,7 +14,8 @@ import (
 // A batch of a few hundred messages in the full shape is a hundred kilobytes, and some
 // clients keep a tool answer that large in a file and show the model only its start. The
 // compact shape carries what reading needs and nothing else: short keys, a minute-precise
-// date, the author's name, the text, what it answers and what is attached. Identifiers of
+// date, the author's name, the text, what it answers, what is attached and what could not
+// be read. Identifiers of
 // authors, usernames, edit dates and per-message links are left out; the link of any
 // message can be built from link_base and its id.
 
@@ -40,8 +41,8 @@ const authorWidth = 24
 
 const formatHelp = "\"compact\" for short keys (i id, d date MM-DDTHH:MM UTC, a author, t text, r reply to, " +
 	"rq the start of the replied message when it is not in the same answer, th thread when it differs from the " +
-	"one read, att attachments, u hidden links, s service), with link_base and link_thread at the top to build " +
-	"links; \"full\" for every field."
+	"one read, att attachments, u hidden links, s service, nr the reason something of the message was not read), " +
+	"with link_base and link_thread at the top to build links; \"full\" for every field."
 
 // Quoting: the start of a replied message that is not in the batch, so an answer whose
 // question came in an earlier batch still reads. At most this many are looked up per
@@ -63,6 +64,7 @@ type compactMessage struct {
 	Att []string `json:"att,omitempty"`
 	U   []string `json:"u,omitempty"`
 	S   string   `json:"s,omitempty"`
+	Nr  string   `json:"nr,omitempty"`
 }
 
 func formatArg(req mcp.CallToolRequest, fallback string) (string, error) {
@@ -87,6 +89,7 @@ func compact(message telegram.Message, thread int) compactMessage {
 		name = append(name[:authorWidth-1], '…')
 	}
 	out.A, out.T, out.R = string(name), message.Text, message.ReplyToMessageID
+	out.Nr = message.NotReadReason
 	if message.ThreadID != thread {
 		out.Th = message.ThreadID
 	}

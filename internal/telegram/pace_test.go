@@ -204,7 +204,8 @@ func TestHistoryCutShortByAFloodWait(t *testing.T) {
 		full = append(full, chatMessage(500-i, january, "m"))
 	}
 
-	invoker := &fakeInvoker{t: t, pages: [][]tg.MessageClass{full}}
+	// A second page stands behind the first, so the history is not over when the wait comes.
+	invoker := &fakeInvoker{t: t, pages: [][]tg.MessageClass{full, {chatMessage(1, january, "older")}}}
 	floodAfterFirst := InvokerFunc(func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
 		if len(invoker.historyOffsets) >= 1 {
 			return &FloodWaitError{Method: "messages.getHistory", Wait: 300 * time.Second}

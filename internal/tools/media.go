@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 	"unicode/utf8"
@@ -60,17 +59,21 @@ func (r *registry) userMedia(ctx context.Context, req mcp.CallToolRequest) (resu
 	return result, nil
 }
 
-func (r *registry) media(ctx context.Context, req mcp.CallToolRequest) *mcp.CallToolResult {
+// messageTarget reads the account, the chat and the one message a reading tool acts on, and
+// checks the rules: a chat the account may not read is refused before Telegram is asked
+// anything. The message is named by message_id or by a link to it in chat_id; what says
+// which message the tool wants, for the refusal.
+func (r *registry) messageTarget(ctx context.Context, req mcp.CallToolRequest, what string) (Account, int64, int, error) {
 	name, client, err := r.account(req)
 	if err != nil {
-		return toolError(err)
+		return nil, 0, 0, err
 	}
 	chatID, ref, err := chatOrLink(ctx, req, client)
 	if err != nil {
-		return toolError(err)
+		return nil, 0, 0, err
 	}
 	if err := r.opts.Rules.Check(access.AccountOwner(name), access.Read, chatID); err != nil {
-		return toolError(err)
+		return nil, 0, 0, err
 	}
 
 	messageID := req.GetInt("message_id", 0)
@@ -78,7 +81,16 @@ func (r *registry) media(ctx context.Context, req mcp.CallToolRequest) *mcp.Call
 		messageID = ref.Message
 	}
 	if messageID <= 0 {
-		return toolError(errors.New("message_id is required: the message carrying the attachment, or a link to it in chat_id"))
+		return nil, 0, 0, fmt.Errorf("message_id is required: %s, or a link to it in chat_id", what)
+	}
+
+	return client, chatID, messageID, nil
+}
+
+func (r *registry) media(ctx context.Context, req mcp.CallToolRequest) *mcp.CallToolResult {
+	client, chatID, messageID, err := r.messageTarget(ctx, req, "the message carrying the attachment")
+	if err != nil {
+		return toolError(err)
 	}
 
 	content, err := client.Media(ctx, chatID, messageID)

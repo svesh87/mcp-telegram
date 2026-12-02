@@ -1,7 +1,7 @@
 # Build on the builder's own architecture and cross-compile, which is what Go is good at.
 # Emulating the target architecture instead would make the arm64 image take minutes for no
 # gain.
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 
 ARG TARGETOS
 ARG TARGETARCH
